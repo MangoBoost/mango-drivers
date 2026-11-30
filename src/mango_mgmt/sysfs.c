@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -12,7 +10,6 @@
 #include "mpipe/netdev.h"
 #include "mpipe/hw.h"
 
-#include <linux/if_ether.h>
 #include <linux/module.h>
 #include <linux/idr.h>
 #include <linux/slab.h>
@@ -29,11 +26,6 @@ static DEFINE_IDA(mango_mgmt_cdev_ida);
 static dev_t mango_mgmt_cdev_devt;
 static struct class *mango_mgmt_cdev_class;
 
-/*
- * Read one field of one sensor from the platform monitor. The monitor reports a
- * whole record now, so the four attributes below differ only in which sensor
- * and which field they pick.
- */
 static ssize_t show_monitor_field(struct mango_mgmt_dev *mgmt, char *buf,
 				  enum mango_mgmt_monitor_sensor sensor,
 				  bool max, const char *unit, u64 divisor)
@@ -144,10 +136,10 @@ static ssize_t macaddr_show(struct device *dev, struct device_attribute *attr,
 
 	ret = mgmt->monitor->get_info(mgmt, MGMT_MONITOR_INFO_MACADDR, mac,
 				      sizeof(mac));
+	ret = mango_mgmt_monitor_check_info(MGMT_MONITOR_INFO_MACADDR, mac,
+					    ret);
 	if (ret < 0)
 		return ret;
-	if (ret < ETH_ALEN)
-		return -ENODATA;
 
 	return sysfs_emit(buf, "%pM\n", mac);
 }
@@ -167,12 +159,6 @@ static struct attribute_group mango_mgmt_attrs_info_group = {
 	.attrs = mango_mgmt_attrs_info,
 };
 
-/* ===== MPIPE attributes ===== */
-
-/*
- * Helper: retrieve mpipe_netdev_priv from mgmt_dev, or NULL if netdev
- * is not yet registered.
- */
 static struct mango_mgmt_mpipe_netdev_priv *
 mango_mgmt_get_mpipe_priv(struct mango_mgmt_dev *mgmt)
 {
@@ -351,12 +337,11 @@ static umode_t mango_mgmt_mpipe_attr_visible(struct kobject *kobj,
 	struct device *dev = kobj_to_dev(kobj);
 	struct mango_mgmt_dev *mgmt = dev_get_drvdata(dev);
 
-	/* NAT attrs are Host-only — hide on SoC */
 	if (mgmt && mango_mgmt_transport_is_soc_device(mgmt)) {
 		if (attr == &dev_attr_host_ip.attr ||
 		    attr == &dev_attr_soc_ip.attr ||
 		    attr == &dev_attr_soc_internal_ip.attr)
-			return 0; /* hidden */
+			return 0;
 	}
 
 	return attr->mode;
@@ -368,33 +353,28 @@ static struct attribute_group mango_mgmt_attrs_mpipe_group = {
 	.is_visible = mango_mgmt_mpipe_attr_visible,
 };
 
-/* ===== MPIPE debug attributes (mpipe_debug/) ===== */
+static ssize_t fill_show(struct device *dev, bool tx, char *buf)
+{
+	struct mango_mgmt_dev *mgmt = dev_get_drvdata(dev);
+	size_t fill;
+	int ret = mgmt ? mango_mgmt_mpipe_fill(mgmt, tx, &fill) : -EIO;
 
-/* Live FIFO state */
+	return ret ?: sysfs_emit(buf, "%zu\n", fill);
+}
 
 static ssize_t tx_fill_show(struct device *dev, struct device_attribute *attr,
 			    char *buf)
 {
-	struct mango_mgmt_dev *mgmt = dev_get_drvdata(dev);
-
-	return mgmt ? sysfs_emit(buf, "%zu\n",
-				 mango_mgmt_mpipe_hw_tx_fill(mgmt))
-		    : -EIO;
+	return fill_show(dev, true, buf);
 }
 static DEVICE_ATTR_RO(tx_fill);
 
 static ssize_t rx_fill_show(struct device *dev, struct device_attribute *attr,
 			    char *buf)
 {
-	struct mango_mgmt_dev *mgmt = dev_get_drvdata(dev);
-
-	return mgmt ? sysfs_emit(buf, "%zu\n",
-				 mango_mgmt_mpipe_hw_rx_fill(mgmt))
-		    : -EIO;
+	return fill_show(dev, false, buf);
 }
 static DEVICE_ATTR_RO(rx_fill);
-
-/* IRQ counters */
 
 static ssize_t irq_count_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
@@ -430,10 +410,8 @@ static ssize_t rx_irq_count_show(struct device *dev,
 static DEVICE_ATTR_RO(rx_irq_count);
 
 static struct attribute *mango_mgmt_attrs_mpipe_debug[] = {
-	/* live state */
-	&dev_attr_tx_fill.attr, &dev_attr_rx_fill.attr,
-	/* IRQ counters */
-	&dev_attr_irq_count.attr, &dev_attr_tx_irq_count.attr,
+	&dev_attr_tx_fill.attr,	     &dev_attr_rx_fill.attr,
+	&dev_attr_irq_count.attr,    &dev_attr_tx_irq_count.attr,
 	&dev_attr_rx_irq_count.attr, NULL
 };
 
@@ -443,9 +421,20 @@ static struct attribute_group mango_mgmt_attrs_mpipe_debug_group = {
 };
 
 static const struct attribute_group *mango_mgmt_attrs_groups[] = {
-	&mango_mgmt_attrs_info_group, &mango_mgmt_attrs_mpipe_group,
-	&mango_mgmt_attrs_mpipe_debug_group, NULL
+	&mango_mgmt_attrs_info_group, &mango_mgmt_attrs_mpipe_group, NULL
 };
+
+int mango_mgmt_sysfs_mpipe_debug_add(struct mango_mgmt_dev *mgmt)
+{
+	return sysfs_create_group(&mgmt->mgmt.cdev->dev.kobj,
+				  &mango_mgmt_attrs_mpipe_debug_group);
+}
+
+void mango_mgmt_sysfs_mpipe_debug_remove(struct mango_mgmt_dev *mgmt)
+{
+	sysfs_remove_group(&mgmt->mgmt.cdev->dev.kobj,
+			   &mango_mgmt_attrs_mpipe_debug_group);
+}
 
 static void mango_mgmt_cdev_release(struct device *dev)
 {
@@ -496,9 +485,6 @@ int mango_mgmt_sysfs_setup(struct mango_mgmt_dev *mgmt)
 	if (err)
 		goto err_put_device;
 
-	/* Initial fops: open + mmap of the MPIPE register window.
-	 * Host's term_client_init may overlay sty_fops afterward; SoC
-	 * keeps these defaults for the device's lifetime. */
 	cdev_init(&cdev->cdev, &mango_mgmt_cdev_fops);
 	cdev->cdev.owner = THIS_MODULE;
 

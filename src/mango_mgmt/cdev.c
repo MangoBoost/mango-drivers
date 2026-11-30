@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module — chardev defaults
- *
- * Default file_operations for /dev/mango-mgmt%d.  Provides open +
- * mmap of the MPIPE register window so userspace tools can drive raw
- * FIFO traffic without going through the netdev framing layer.
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -33,8 +27,6 @@ int mango_mgmt_cdev_mmap_common(struct mango_mgmt_dev *mgmt,
 	if (ret)
 		return ret;
 
-	/* Reject overflow before bounds-checking so a malicious huge
-	 * vm_pgoff cannot wrap (off + len) into a small value. */
 	len = vma->vm_end - vma->vm_start;
 	off = (size_t)vma->vm_pgoff << PAGE_SHIFT;
 	if (off + len < off || off + len > size)

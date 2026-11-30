@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -11,9 +9,6 @@
 #include "dev.h"
 
 #include <monitor_api.h>
-
-/* Defined in mango_mgmt/smi/smi_api.h; passed by pointer only. */
-struct smi_qsfp_status;
 
 enum mango_mgmt_monitor_type {
 	MGMT_MONITOR_TYPE_SMI = 0,
@@ -45,29 +40,15 @@ enum mango_mgmt_monitor_info {
 	MGMT_MOINTOR_INFO_NUM,
 };
 
-/* Defined in smi/smi_api.h; backends only pass the pointer through. */
-struct smi_qsfp_status;
-
 struct mango_mgmt_monitor {
 	enum mango_mgmt_monitor_type type;
 
-	/* Whether this backend can be the device's monitor: selectable, not
-	 * ready to answer -- SMI claims before its own attach. */
 	int (*claim)(struct mango_mgmt_dev *);
-	/* One read per sensor, reporting whatever the backend has. A backend
-	 * without a current value or thresholds simply leaves them out. The
-	 * types are the neutral ones, so a caller never sees which backend
-	 * answered. */
 	int (*get_sensor)(struct mango_mgmt_dev *,
 			  enum mango_mgmt_monitor_sensor sensor,
 			  struct mango_mgmt_sensor_reading *out);
-	/* Reads one info item into the caller's buffer. Returns the bytes
-	 * filled, or a negative error; a buffer shorter than the item's
-	 * published length is -EINVAL. */
 	ssize_t (*get_info)(struct mango_mgmt_dev *,
 			    enum mango_mgmt_monitor_info, u8 *buf, size_t len);
-	int (*get_qsfp_status)(struct mango_mgmt_dev *, u8 link,
-			       struct smi_qsfp_status *status, u8 *num_links);
 	int (*register_alarm_notifier)(struct mango_mgmt_dev *,
 				       struct notifier_block *);
 	int (*unregister_alarm_notifier)(struct mango_mgmt_dev *,
@@ -75,6 +56,9 @@ struct mango_mgmt_monitor {
 };
 
 struct mango_mgmt_monitor *mango_mgmt_monitor_get(struct mango_mgmt_dev *);
+
+ssize_t mango_mgmt_monitor_check_info(enum mango_mgmt_monitor_info info,
+				      const u8 *buf, ssize_t ret);
 
 int mango_mgmt_monitor_register(void);
 void mango_mgmt_monitor_unregister(void);

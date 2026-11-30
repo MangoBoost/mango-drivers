@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module - Frontend Implementation
- *
- * Composes the components a management function carries: MGMT (its class
- * device, then MPIPE -> RPC API -> terminal) and SMI. Each comes up and goes
- * down on its own; only the shared resources fail the probe.
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -22,8 +16,6 @@
 #include "dev.h"
 #include "regmap.h"
 
-/* MPIPE link (HW + netdev, registered down), the RPC API on it, then the
- * terminal: virtio-console server on the SoC, chardev client on the Host. */
 static int mango_mgmt_frontend_mpipe_init(struct mango_mgmt_dev *mgmt)
 {
 	bool is_soc = mango_mgmt_transport_is_soc_device(mgmt);
@@ -35,10 +27,14 @@ static int mango_mgmt_frontend_mpipe_init(struct mango_mgmt_dev *mgmt)
 		return ret;
 	}
 
+	ret = mango_mgmt_sysfs_mpipe_debug_add(mgmt);
+	if (ret)
+		goto err_channel;
+
 	ret = mango_mgmt_api_init(mgmt);
 	if (ret < 0) {
 		dev_err(mgmt->dev, "mango_mgmt_api_init failed (%d)", ret);
-		goto err_channel;
+		goto err_debug;
 	}
 
 	ret = is_soc ? mango_mgmt_term_server_init(mgmt)
@@ -52,6 +48,8 @@ static int mango_mgmt_frontend_mpipe_init(struct mango_mgmt_dev *mgmt)
 
 err_api:
 	mango_mgmt_api_exit(mgmt);
+err_debug:
+	mango_mgmt_sysfs_mpipe_debug_remove(mgmt);
 err_channel:
 	mango_mgmt_mpipe_exit(mgmt);
 	return ret;
@@ -65,12 +63,10 @@ static void mango_mgmt_frontend_mpipe_exit(struct mango_mgmt_dev *mgmt)
 		mango_mgmt_term_client_exit(mgmt);
 
 	mango_mgmt_api_exit(mgmt);
+	mango_mgmt_sysfs_mpipe_debug_remove(mgmt);
 	mango_mgmt_mpipe_exit(mgmt);
 }
 
-/* Class device first: its minor is the devid the API and netdev take their
- * names from. The FIFO chain follows where it works, and ready marks the
- * service registered. */
 static int mango_mgmt_frontend_mgmt_init(struct mango_mgmt_dev *mgmt)
 {
 	bool is_soc = mango_mgmt_transport_is_soc_device(mgmt);
@@ -112,20 +108,13 @@ static void mango_mgmt_frontend_mgmt_exit(struct mango_mgmt_dev *mgmt)
 
 int mango_mgmt_frontend_init_device(struct mango_mgmt_dev *mgmt)
 {
-	/* MPIPE is the MGMT component's: no FIFO, no surface. A card built
-	 * without one says so in CONFIGURATION and binds with SMI alone. */
 	bool want_mgmt = mango_mgmt_dev_has_mpipe(mgmt);
 	bool want_smi = mgmt->desc->smi != MGMT_SMI_NONE;
 	int mgmt_ret = -ENODEV, smi_ret = -ENODEV;
 
-	/* A card built without MPIPE is the normal case for its owner, so
-	 * only the debug log says why there is no MGMT surface. */
 	if (!want_mgmt && mango_mgmt_regmap_has(mgmt, MGMT_BLK_MPIPE))
 		dev_dbg(mgmt->dev, "No MPIPE on this card; MGMT skipped");
 
-	/* Neither component: the SoC's management node of such a card, since
-	 * its SMI rides a device of its own. -ENODEV is the bus's quiet "not
-	 * for this driver", and the transports let it pass without an error. */
 	if (!want_mgmt && !want_smi) {
 		dev_info(
 			mgmt->dev,
@@ -139,11 +128,8 @@ int mango_mgmt_frontend_init_device(struct mango_mgmt_dev *mgmt)
 			dev_err(mgmt->dev, "MGMT unavailable (%d)", mgmt_ret);
 	}
 
-	/* Last: attach waits for the card's SMC, which MPIPE need not. */
 	if (want_smi) {
 		smi_ret = mango_mgmt_smi_attach(mgmt);
-		/* A deferral is the bus's to retry, so the whole function
-		 * goes back rather than binding without SMI for good. */
 		if (smi_ret == -EPROBE_DEFER) {
 			mango_mgmt_frontend_mgmt_exit(mgmt);
 			return smi_ret;
@@ -152,8 +138,6 @@ int mango_mgmt_frontend_init_device(struct mango_mgmt_dev *mgmt)
 			dev_err(mgmt->dev, "SMI unavailable (%d)", smi_ret);
 	}
 
-	/* One component up is a bound function; none is a failed probe,
-	 * already explained above by the component that did not come up. */
 	if (mgmt_ret && smi_ret)
 		return want_mgmt ? mgmt_ret : smi_ret;
 
@@ -170,23 +154,26 @@ void mango_mgmt_frontend_cleanup_device(struct mango_mgmt_dev *mgmt)
 	mango_mgmt_frontend_mgmt_exit(mgmt);
 }
 
-void mango_mgmt_frontend_quiesce(struct mango_mgmt_dev *mgmt)
+void mango_mgmt_frontend_quiesce(struct mango_mgmt_dev *mgmt, bool failed)
 {
 	atomic_set(&mgmt->mgmt.ready, 0);
 	mango_mgmt_mpipe_quiesce(mgmt);
-	mango_mgmt_smi_quiesce(mgmt);
+	mango_mgmt_smi_quiesce(mgmt, failed);
+}
+
+int mango_mgmt_frontend_try_shut(struct mango_mgmt_dev *mgmt)
+{
+	return mango_mgmt_smi_try_shut(mgmt);
 }
 
 int mango_mgmt_frontend_resume(struct mango_mgmt_dev *mgmt)
 {
 	int ret = mango_mgmt_mpipe_resume(mgmt);
 
+	mango_mgmt_smi_resume(mgmt);
 	if (ret)
 		return ret;
 	if (mgmt->mgmt.netdev)
 		atomic_set(&mgmt->mgmt.ready, 1);
-	/* The submit gate reopens only on a fresh attach. */
-	if (mgmt->smi)
-		dev_warn(mgmt->dev, "SMI stays quiesced until re-attach");
 	return 0;
 }

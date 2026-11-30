@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
 #include <linux/module.h>
 #include <linux/errno.h>
+#include <linux/etherdevice.h>
 
 #include "dev.h"
 #include "regmap.h"
@@ -45,14 +44,16 @@ struct mango_mgmt_monitor *mango_mgmt_monitor_get(struct mango_mgmt_dev *mgmt)
 	return NULL;
 }
 
-/* ===== Implementation-agnostic monitor API =====
- *
- * Resolve a caller-supplied HW address to its device and dispatch to the
- * per-device monitor backend, selected at probe time.
- */
+ssize_t mango_mgmt_monitor_check_info(enum mango_mgmt_monitor_info info,
+				      const u8 *buf, ssize_t ret)
+{
+	if (ret < 0 || info != MGMT_MONITOR_INFO_MACADDR)
+		return ret;
+	if (ret < ETH_ALEN || !is_valid_ether_addr(buf))
+		return -ENODATA;
+	return ret;
+}
 
-/* No management device answers at @hw_addr -- none registered, or its MGMT
- * component is down -- so the SMI backend resolves the address itself. */
 int mango_mgmt_monitor_get_info(const char *hw_addr,
 				enum mango_mgmt_monitor_card_info type, u8 *buf,
 				size_t len)
@@ -81,7 +82,7 @@ int mango_mgmt_monitor_get_info(const char *hw_addr,
 	else
 		ret = mgmt->monitor->get_info(mgmt, info, buf, len);
 
-	/* This API reports success as 0; the length stays inside the vtable. */
+	ret = mango_mgmt_monitor_check_info(info, buf, ret);
 	return ret < 0 ? ret : 0;
 }
 EXPORT_SYMBOL_GPL(mango_mgmt_monitor_get_info);
@@ -106,34 +107,11 @@ int mango_mgmt_monitor_get_sensor(const char *hw_addr,
 }
 EXPORT_SYMBOL_GPL(mango_mgmt_monitor_get_sensor);
 
-int mango_mgmt_monitor_get_qsfp_status(const char *hw_addr, u8 link,
-				       struct smi_qsfp_status *status,
-				       u8 *num_links)
-{
-	struct mango_mgmt_dev *mgmt;
-
-	if (!status)
-		return -EINVAL;
-
-	/* This API carries SMI's own record, so the fallback is SMI's read. */
-	mgmt = mango_mgmt_dev_by_addr(hw_addr);
-	if (!mgmt || !mgmt->monitor)
-		return mango_mgmt_smi_get_qsfp_status(hw_addr, link, status,
-						      num_links);
-
-	if (!mgmt->monitor->get_qsfp_status)
-		return -EOPNOTSUPP;
-
-	return mgmt->monitor->get_qsfp_status(mgmt, link, status, num_links);
-}
-EXPORT_SYMBOL_GPL(mango_mgmt_monitor_get_qsfp_status);
-
 int mango_mgmt_monitor_register_alarm_notifier(const char *hw_addr,
 					       struct notifier_block *nb)
 {
 	struct mango_mgmt_dev *mgmt = mango_mgmt_dev_by_addr(hw_addr);
 
-	/* The SMI notifier is driver-wide, so it answers without a device. */
 	if (!mgmt || !mgmt->monitor)
 		return mango_mgmt_smi_register_alarm_notifier(nb);
 

@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module - SMI-based monitor
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -15,13 +13,9 @@
 
 static int mango_mgmt_smi_claim(struct mango_mgmt_dev *mgmt)
 {
-	/* Nothing to start: the SMI command plane comes up on its own, and
-	 * this backend answers through whichever SMI serves the device. */
 	return 0;
 }
 
-/* SMI vocabulary <-> the monitor API's neutral types. QSFP is not here:
- * that API carries the SMI struct itself. */
 static enum smi_sensor_type
 smi_sensor_type_of(enum mango_mgmt_monitor_sensor sensor)
 {
@@ -39,7 +33,7 @@ smi_sensor_type_of(enum mango_mgmt_monitor_sensor sensor)
 	}
 }
 
-static void smi_reading_to_monitor(const struct smi_sensor_reading *reading,
+static void smi_reading_to_monitor(const struct smi_sensor_report *reading,
 				   struct mango_mgmt_sensor_reading *out)
 {
 	static const enum smi_sensor_threshold to_smi_threshold[] = {
@@ -82,7 +76,6 @@ static void smi_reading_to_monitor(const struct smi_sensor_reading *reading,
 	}
 }
 
-/* Buffer length for a board info item; 0 when the monitor has no such item. */
 static size_t smi_board_info_of(enum mango_mgmt_monitor_info info,
 				enum smi_board_info *type)
 {
@@ -98,14 +91,12 @@ static size_t smi_board_info_of(enum mango_mgmt_monitor_info info,
 	}
 }
 
-/* Address-keyed entry points: a design without a management IP registers no
- * management device yet answers monitoring from its SMI. */
 int mango_mgmt_smi_get_sensor_by_addr(const char *hw_addr,
 				      enum mango_mgmt_monitor_sensor sensor,
 				      struct mango_mgmt_sensor_reading *out)
 {
 	enum smi_sensor_type type = smi_sensor_type_of(sensor);
-	struct smi_sensor_reading reading;
+	struct smi_sensor_report reading;
 	int ret;
 
 	if (!hw_addr)
@@ -131,18 +122,16 @@ ssize_t mango_mgmt_smi_get_info_by_addr(const char *hw_addr,
 	if (!hw_addr || !need || len < need)
 		return -EINVAL;
 
-	/* libsmi writes only the bytes the card reported, and says how many. */
 	memset(buf, 0, need);
 	return mango_mgmt_smi_get_board_info(hw_addr, type, buf, need);
 }
 
-/* Per-device entry points: the SMI serving the device, own or sibling. */
 static int mango_mgmt_smi_get_sensor(struct mango_mgmt_dev *mgmt,
 				     enum mango_mgmt_monitor_sensor sensor,
 				     struct mango_mgmt_sensor_reading *out)
 {
 	enum smi_sensor_type type = smi_sensor_type_of(sensor);
-	struct smi_sensor_reading reading;
+	struct smi_sensor_report reading;
 	int ret;
 
 	if (type == SMI_SENSOR_MAX)
@@ -187,7 +176,6 @@ struct mango_mgmt_monitor mango_mgmt_smi = {
 	.claim = mango_mgmt_smi_claim,
 	.get_sensor = mango_mgmt_smi_get_sensor,
 	.get_info = mango_mgmt_smi_get_info,
-	.get_qsfp_status = mango_mgmt_smi_dev_qsfp,
 	.register_alarm_notifier = mango_mgmt_smi_register_alarm,
 	.unregister_alarm_notifier = mango_mgmt_smi_unregister_alarm,
 };

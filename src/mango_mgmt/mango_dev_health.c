@@ -1,23 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * mango_dev health -- devlink health reporter for a mango hardware unit.
- *
- * The only remedy the datapath responds to is a PCIe re-enumeration of the
- * whole unit. The fatal reporter's .recover performs it.
- *
- * The instance is anchored on a device of this layer's own bus, parented on
- * the unit's class node. A data function would be evicted by the recovery it
- * reports, and the class node has no bus while devlink_nl_put_handle()
- * dereferences devlink->dev->bus->name.
- *
- * One reporter only. Any reporter with a .recover gets auto_recover,
- * and an observability-only companion would arm a bus reset or report nothing.
- *
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
  */
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/jiffies.h>
+#include <linux/kernel.h>
+#include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
@@ -39,14 +28,6 @@
 #define MANGO_DEV_LABEL_LEN 16
 #define MANGO_DEV_BDF_LEN 16
 
-/**
- * struct mango_dev_health_record - the fatal reporter's last report
- * @reason: summary text, copied because the reporting module may unload.
- * @source: decoded label for what raised it, empty when none was given.
- * @src_aux: decoded label for the aux that raised it, empty otherwise.
- * @code: source-specific status word, such as a PCIe AER status.
- * @has_code: @code carries a value. A zero status is meaningful.
- */
 struct mango_dev_health_record {
 	char reason[MANGO_DEV_REASON_LEN];
 	char source[MANGO_DEV_LABEL_LEN];
@@ -55,26 +36,6 @@ struct mango_dev_health_record {
 	bool has_code;
 };
 
-/**
- * struct mango_dev_health - the devlink health state of one hardware unit
- * @hw: the unit this belongs to.
- * @devlink: devlink instance anchored on @anchor.
- * @fatal: the destructive reporter, NULL when it could not be created.
- * @anchor: device on the mango_dev bus the instance is registered on. Not a
- *          PCI function, and therefore untouched by the eviction.
- * @recover_work: deferred body of .recover, owned by the unit for the same
- *                reason; queued again while a reset fence holds the unit.
- * @recover_deferred: the hold has been said once (@recover_work alone).
- * @recover_attempts: recoveries taken in the current window (@hw->reset_lock).
- * @recover_window: jiffies at the start of the window (@hw->reset_lock).
- * @recover_abandoned: budget spent until an operator reset (@hw->reset_lock).
- * @fault_lock: guards @fault_pending and @fault_seq. Taken outside
- *              @hw->reset_lock, a recovery in flight must not block a report.
- * @fault_pending: a fatal was reported and no recovery has cleared it yet.
- * @fault_seq: bumped on every fatal report, tells a fault raised mid-recovery
- *             from the one the recovery ran for.
- * @record: the last report.
- */
 struct mango_dev_health {
 	struct mango_dev *hw;
 	struct devlink *devlink;
@@ -82,6 +43,7 @@ struct mango_dev_health {
 	struct device *anchor;
 	struct delayed_work recover_work;
 	bool recover_deferred;
+	bool recover_stopped;
 
 	unsigned int recover_attempts;
 	unsigned long recover_window;
@@ -90,26 +52,16 @@ struct mango_dev_health {
 	spinlock_t fault_lock;
 	bool fault_pending;
 	u32 fault_seq;
+	u32 evicted_seq;
 
+	struct mutex record_lock;
 	struct mango_dev_health_record record;
 };
 
-/*
- * Must stay zero. devlink marks the reporter ERROR before it tests the grace
- * period. A report inside the period is dropped without a recovery, and every
- * later one is dropped on the previous-error-not-recovered test.
- * MANGO_DEV_RECOVER_BUDGET is the rate limit instead.
- */
 #define MANGO_DEV_HEALTH_GRACE_MS 0
 
-/*
- * A broken bitfile faults again on every successful re-enumeration. Success
- * therefore never clears the counter, only a quiet window or an operator does.
- */
 #define MANGO_DEV_RECOVER_BUDGET 3
 #define MANGO_DEV_RECOVER_WINDOW_MS (10 * 60 * 1000)
-/* How long a recovery a reset fence holds back waits to ask again. */
-#define MANGO_DEV_RECOVER_RETRY_MS (5000)
 
 static struct mango_dev_health *
 mango_dev_health_from_reporter(struct devlink_health_reporter *reporter)
@@ -117,12 +69,6 @@ mango_dev_health_from_reporter(struct devlink_health_reporter *reporter)
 	return devlink_health_reporter_priv(reporter);
 }
 
-/**
- * mango_dev_budget_take() - claim one autonomous recovery from the budget.
- * @health: the unit's health state. Caller holds @health->hw->reset_lock.
- *
- * Return: true when a recovery may proceed. Abandoned is sticky until reset.
- */
 static bool mango_dev_budget_take(struct mango_dev_health *health)
 {
 	unsigned long now = jiffies;
@@ -151,12 +97,6 @@ static bool mango_dev_budget_take(struct mango_dev_health *health)
 	return true;
 }
 
-/**
- * mango_dev_alive_locked() - whether this unit is working right now
- * @health: the unit's health state. Caller holds mango_dev_lock.
- *
- * Return: true when no member is absent and no fault is pending.
- */
 static bool mango_dev_alive_locked(struct mango_dev_health *health)
 {
 	struct mango_dev_func *f;
@@ -169,13 +109,6 @@ static bool mango_dev_alive_locked(struct mango_dev_health *health)
 	return !READ_ONCE(health->fault_pending);
 }
 
-/**
- * mango_dev_health_sync() - settle the reporter state on the unit
- * @hw: the hardware unit. Caller holds mango_dev_lock.
- *
- * Suppressed while reset_in_flight is set, a reset tears the roster up by
- * design. The state is settled once at its end.
- */
 void mango_dev_health_sync(struct mango_dev *hw)
 {
 	struct mango_dev_health *health = hw->health;
@@ -191,10 +124,6 @@ void mango_dev_health_sync(struct mango_dev *hw)
 				       : DEVLINK_HEALTH_REPORTER_STATE_ERROR);
 }
 
-/**
- * mango_dev_fault_arm() - record that a fatal was just reported
- * @health: the unit's health state.
- */
 static void mango_dev_fault_arm(struct mango_dev_health *health)
 {
 	spin_lock(&health->fault_lock);
@@ -203,12 +132,6 @@ static void mango_dev_fault_arm(struct mango_dev_health *health)
 	spin_unlock(&health->fault_lock);
 }
 
-/**
- * mango_dev_fault_seq() - the sequence number of the last fatal report
- * @health: the unit's health state.
- *
- * Return: the current sequence number.
- */
 static u32 mango_dev_fault_seq(struct mango_dev_health *health)
 {
 	u32 seq;
@@ -220,15 +143,12 @@ static u32 mango_dev_fault_seq(struct mango_dev_health *health)
 	return seq;
 }
 
-/**
- * mango_dev_fault_settle() - lower the pending flag if no newer fault arrived
- * @health: the unit's health state.
- * @seq: the sequence number the caller snapshotted before its reset.
- *
- * Return: true when the flag was lowered, false when a newer fault stands.
- *         Compare and clear in one step, or a report landing between them
- *         would have its own fault erased.
- */
+void mango_dev_fault_evicted(struct mango_dev *hw)
+{
+	if (hw->health)
+		hw->health->evicted_seq = mango_dev_fault_seq(hw->health);
+}
+
 static bool mango_dev_fault_settle(struct mango_dev_health *health, u32 seq)
 {
 	bool settled;
@@ -240,6 +160,12 @@ static bool mango_dev_fault_settle(struct mango_dev_health *health, u32 seq)
 	spin_unlock(&health->fault_lock);
 
 	return settled;
+}
+
+void mango_dev_fault_settle_evicted(struct mango_dev *hw)
+{
+	if (hw->health)
+		mango_dev_fault_settle(hw->health, hw->health->evicted_seq);
 }
 
 void mango_dev_budget_clear(struct mango_dev *hw)
@@ -258,30 +184,31 @@ void mango_dev_budget_clear(struct mango_dev *hw)
 	spin_unlock(&health->fault_lock);
 }
 
-/**
- * mango_dev_recover_work_fn() - the deferred body of the fatal .recover.
- * @w: @health->recover_work.
- *
- * .recover runs synchronously inside devlink_health_report(), which mango_core
- * calls from its own fatal work. Re-enumerating there deadlocks, the evicted
- * data functions' .remove waits on that very work. So .recover only queues,
- * and this runs on work the unit owns. The budget is claimed here because it
- * lives under @reset_lock, which .recover must not take behind a recovery in
- * flight. A fault raised during the re-enumeration is recovered again from
- * here, devlink drops its report while the reporter is still at ERROR.
- */
+static void mango_dev_record_reason(struct mango_dev_health *health, char *buf)
+{
+	mutex_lock(&health->record_lock);
+	strscpy(buf, health->record.reason, MANGO_DEV_REASON_LEN);
+	mutex_unlock(&health->record_lock);
+}
+
 static void mango_dev_recover_work_fn(struct work_struct *w)
 {
 	struct mango_dev_health *health = container_of(
 		to_delayed_work(w), struct mango_dev_health, recover_work);
-	const struct mango_dev_health_record *fault = &health->record;
+	char reason[MANGO_DEV_REASON_LEN];
 	struct mango_dev *hw = health->hw;
 	bool again = false;
-	u32 seq;
 	int ret;
 
 	do {
 		mutex_lock(&hw->reset_lock);
+		if (READ_ONCE(health->recover_stopped)) {
+			mutex_unlock(&hw->reset_lock);
+			dev_info(
+				hw->dev,
+				"autonomous recovery dropped: module unload\n");
+			return;
+		}
 		if (mango_dev_reset_claim(hw)) {
 			mutex_unlock(&hw->reset_lock);
 			if (!health->recover_deferred)
@@ -295,8 +222,17 @@ static void mango_dev_recover_work_fn(struct work_struct *w)
 			return;
 		}
 		health->recover_deferred = false;
-		/* An operator reset meanwhile cleared the fault: nothing is
-		 * left to recover. */
+		if (READ_ONCE(hw->thermal_state) != MANGO_DEV_THERMAL_NONE) {
+			mango_dev_reset_unclaim(hw);
+			mutex_unlock(&hw->reset_lock);
+			dev_info(
+				hw->dev,
+				"autonomous recovery skipped: over-temperature removal requested or attempted\n");
+			mutex_lock(&mango_dev_lock);
+			mango_dev_health_sync(hw);
+			mutex_unlock(&mango_dev_lock);
+			return;
+		}
 		if (!READ_ONCE(health->fault_pending)) {
 			mango_dev_reset_unclaim(hw);
 			mutex_unlock(&hw->reset_lock);
@@ -310,13 +246,14 @@ static void mango_dev_recover_work_fn(struct work_struct *w)
 			mutex_unlock(&mango_dev_lock);
 			return;
 		}
-		seq = mango_dev_fault_seq(health);
+		mango_dev_record_reason(health, reason);
 		dev_warn(hw->dev, "autonomous recovery %u/%u: %s\n",
 			 health->recover_attempts, MANGO_DEV_RECOVER_BUDGET,
-			 fault->reason[0] ? fault->reason : "hw fault");
+			 reason[0] ? reason : "hw fault");
 		ret = mango_dev_reset_remove(hw, true);
 		mango_dev_reset_unclaim(hw);
-		again = !ret && !mango_dev_fault_settle(health, seq);
+		again = !ret &&
+			!mango_dev_fault_settle(health, health->evicted_seq);
 		mutex_unlock(&hw->reset_lock);
 
 		if (!ret && health->fatal)
@@ -325,7 +262,11 @@ static void mango_dev_recover_work_fn(struct work_struct *w)
 		mango_dev_health_sync(hw);
 		mutex_unlock(&mango_dev_lock);
 
-		if (ret)
+		if (ret == -ECANCELED)
+			dev_warn(
+				hw->dev,
+				"autonomous recovery cancelled: an over-temperature removal was requested during it\n");
+		else if (ret)
 			dev_err(hw->dev,
 				"autonomous recovery failed (%d); device left down\n",
 				ret);
@@ -338,39 +279,26 @@ static void mango_dev_recover_work_fn(struct work_struct *w)
 	} while (again);
 }
 
-/*
- * -EINPROGRESS leaves the outcome to the work: a 0 would count a recovery not
- * yet tried. An abandoned unit is refused; a
- * reset fence is the work's to judge.
- */
 static int mango_dev_health_recover(struct devlink_health_reporter *reporter,
 				    void *priv_ctx)
 {
 	struct mango_dev_health *health =
 		mango_dev_health_from_reporter(reporter);
+	bool stopped;
 
 	if (READ_ONCE(health->recover_abandoned))
 		return -ENODEV;
 
-	queue_delayed_work(system_unbound_wq, &health->recover_work, 0);
+	spin_lock(&health->fault_lock);
+	stopped = health->recover_stopped;
+	if (!stopped)
+		queue_delayed_work(system_unbound_wq, &health->recover_work, 0);
+	spin_unlock(&health->fault_lock);
+	if (stopped)
+		return -ESHUTDOWN;
 	return -EINPROGRESS;
 }
 
-/*
- * The dump is the detection-time record alone. MMIO is gated dead by the time
- * a fatal is reported, and a register snapshot at detection time would not
- * tell a wedged unit from a healthy one. devlink runs this inline under devl_lock ahead of .recover, and a non-posted
- * read into a stuck endpoint would block the recovery it describes.
- *
- * fmsg puts return void from v6.8 and are not __must_check before that.
- */
-
-/**
- * mango_dev_primary_bdf() - format the unit's primary function as a BDF.
- * @hw: the unit. hw_id carries PCI_DEVID(bus, devfn) in its low 16 bits.
- * @buf: receives "DOMAIN:BUS:SLOT.FUNC".
- * @len: length of @buf.
- */
 static void mango_dev_primary_bdf(const struct mango_dev *hw, char *buf,
 				  size_t len)
 {
@@ -389,8 +317,40 @@ static void mango_dev_primary_bdf_put(struct devlink_fmsg *fmsg,
 	devlink_fmsg_string_pair_put(fmsg, "primary_bdf", bdf);
 }
 
-static void mango_dev_health_dump_fill(struct mango_dev_health *health,
-				       struct devlink_fmsg *fmsg)
+static void mango_dev_dump_section_put(struct devlink_fmsg *fmsg,
+				       const struct mango_dev_dump_section *sec)
+{
+	u32 nhdr = min_t(u32, sec->nhdr, MANGO_DEV_DUMP_MAX_KEYS);
+	u32 nkeys = min_t(u32, sec->nchunk_keys, MANGO_DEV_DUMP_MAX_KEYS);
+	u32 i, k;
+
+	devlink_fmsg_pair_nest_start(fmsg, sec->name);
+	devlink_fmsg_obj_nest_start(fmsg);
+	for (i = 0; i < nhdr; i++)
+		devlink_fmsg_u64_pair_put(fmsg, sec->hdr_keys[i],
+					  sec->hdr_vals[i]);
+	devlink_fmsg_arr_pair_nest_start(fmsg, "chunks");
+	for (i = 0; i < sec->nchunks; i++) {
+		const struct mango_dev_dump_chunk *c = &sec->chunks[i];
+
+		devlink_fmsg_obj_nest_start(fmsg);
+		for (k = 0; k < nkeys; k++)
+			devlink_fmsg_u64_pair_put(fmsg, sec->chunk_keys[k],
+						  c->keys[k]);
+		devlink_fmsg_binary_pair_put(fmsg, sec->data_key, c->data,
+					     min_t(u32, c->len,
+						   MANGO_DEV_DUMP_CHUNK_MAX));
+		devlink_fmsg_obj_nest_end(fmsg);
+	}
+	devlink_fmsg_arr_pair_nest_end(fmsg);
+	devlink_fmsg_obj_nest_end(fmsg);
+	devlink_fmsg_pair_nest_end(fmsg);
+}
+
+static void
+mango_dev_health_dump_fill(struct mango_dev_health *health,
+			   struct devlink_fmsg *fmsg,
+			   const struct mango_dev_dump_section *attach)
 {
 	const struct mango_dev_health_record *rec = &health->record;
 
@@ -403,42 +363,22 @@ static void mango_dev_health_dump_fill(struct mango_dev_health *health,
 		devlink_fmsg_string_pair_put(fmsg, "source_aux", rec->src_aux);
 	if (rec->has_code)
 		devlink_fmsg_u64_pair_put(fmsg, "source_code", rec->code);
+	if (attach)
+		mango_dev_dump_section_put(fmsg, attach);
 }
 
-/**
- * enum mango_dev_verdict - how bad this unit's condition is
- * @MANGO_DEV_VERDICT_NORMAL: whole roster on the bus, nothing outstanding.
- * @MANGO_DEV_VERDICT_RECOVERABLE: a fault is latched and the budget has room.
- * @MANGO_DEV_VERDICT_FATAL: a member is missing, or the budget is spent.
- */
 enum mango_dev_verdict {
 	MANGO_DEV_VERDICT_NORMAL,
 	MANGO_DEV_VERDICT_RECOVERABLE,
 	MANGO_DEV_VERDICT_FATAL,
 };
 
-/**
- * mango_dev_roster_incomplete() - whether a member function is missing
- * @present: member functions currently on the bus.
- * @total: member functions registered.
- *
- * Return: true when the whole roster is not on the bus.
- */
 static bool mango_dev_roster_incomplete(unsigned int present,
 					unsigned int total)
 {
 	return !total || present < total;
 }
 
-/**
- * mango_dev_verdict_of() - the ladder the severity and remedy words share
- * @health: the unit's health state.
- * @present: member functions currently on the bus.
- * @total: member functions registered.
- *
- * Return: the unit's verdict. Status is not on this ladder, a latched fault
- *         with budget left and one without share a status and not a remedy.
- */
 static enum mango_dev_verdict
 mango_dev_verdict_of(struct mango_dev_health *health, unsigned int present,
 		     unsigned int total)
@@ -451,14 +391,6 @@ mango_dev_verdict_of(struct mango_dev_health *health, unsigned int present,
 	return MANGO_DEV_VERDICT_NORMAL;
 }
 
-/**
- * mango_dev_status() - what this unit is doing, on the devlink vocabulary
- * @health: the unit's health state.
- * @present: member functions currently on the bus.
- * @total: member functions registered.
- *
- * Return: "recovering", "error" or "healthy". See mango_dev_verdict_of().
- */
 static const char *mango_dev_status(struct mango_dev_health *health,
 				    unsigned int present, unsigned int total)
 {
@@ -470,12 +402,6 @@ static const char *mango_dev_status(struct mango_dev_health *health,
 	return "healthy";
 }
 
-/**
- * mango_dev_severity() - how bad the error is
- * @verdict: the unit's verdict.
- *
- * Return: a stable label.
- */
 static const char *mango_dev_severity(enum mango_dev_verdict verdict)
 {
 	static const char *const names[] = {
@@ -487,12 +413,6 @@ static const char *mango_dev_severity(enum mango_dev_verdict verdict)
 	return names[verdict];
 }
 
-/**
- * mango_dev_remedy() - what makes this unit work again
- * @verdict: the unit's verdict.
- *
- * Return: a stable label, the field an operator acts on.
- */
 static const char *mango_dev_remedy(enum mango_dev_verdict verdict)
 {
 	static const char *const names[] = {
@@ -504,14 +424,10 @@ static const char *mango_dev_remedy(enum mango_dev_verdict verdict)
 	return names[verdict];
 }
 
-/*
- * The live view. Each input behind status/severity/remedy is emitted beside
- * it. last_fault_reason outlives the fault, fault_pending says it is current.
- */
 static void mango_dev_health_diagnose_fill(struct mango_dev_health *health,
 					   struct devlink_fmsg *fmsg)
 {
-	const struct mango_dev_health_record *rec = &health->record;
+	char reason[MANGO_DEV_REASON_LEN];
 	unsigned int present = 0, total = 0;
 	enum mango_dev_verdict verdict;
 	struct mango_dev_func *f;
@@ -544,8 +460,9 @@ static void mango_dev_health_diagnose_fill(struct mango_dev_health *health,
 				  MANGO_DEV_RECOVER_BUDGET);
 	devlink_fmsg_bool_pair_put(fmsg, "recover_abandoned",
 				   health->recover_abandoned);
+	mango_dev_record_reason(health, reason);
 	devlink_fmsg_string_pair_put(fmsg, "last_fault_reason",
-				     rec->reason[0] ? rec->reason : "none");
+				     reason[0] ? reason : "none");
 
 	devlink_fmsg_arr_pair_nest_start(fmsg, "members");
 	list_for_each_entry (f, &health->hw->funcs, node) {
@@ -563,8 +480,12 @@ static void mango_dev_health_diagnose_fill(struct mango_dev_health *health,
 static int mango_dev_health_dump(struct devlink_health_reporter *reporter,
 				 struct devlink_fmsg *fmsg, void *priv_ctx)
 {
-	mango_dev_health_dump_fill(mango_dev_health_from_reporter(reporter),
-				   fmsg);
+	struct mango_dev_health *health =
+		mango_dev_health_from_reporter(reporter);
+
+	mutex_lock(&health->record_lock);
+	mango_dev_health_dump_fill(health, fmsg, priv_ctx);
+	mutex_unlock(&health->record_lock);
 	return 0;
 }
 
@@ -608,10 +529,6 @@ static const struct devlink_health_reporter_ops mango_dev_fatal_ops = {
 #endif
 };
 
-/*
- * fw.mgmt is what firmware stated at probe, read from the SMI function without
- * a frame. No serial_number, there is no PCI DSN and the slot is the handle.
- */
 static int mango_dev_devlink_info_get(struct devlink *devlink,
 				      struct devlink_info_req *req,
 				      struct netlink_ext_ack *extack)
@@ -643,12 +560,6 @@ static struct bus_type mango_dev_bus_type = {
 	.name = "mango_dev",
 };
 
-/**
- * mango_dev_anchor_create() - build the device to anchor devlink on.
- * @health: the unit's health state. @health->hw->dev must exist.
- *
- * Return: 0 on success, with @health->anchor set.
- */
 static int mango_dev_anchor_create(struct mango_dev_health *health)
 {
 	struct platform_device *pdev;
@@ -687,19 +598,11 @@ static void mango_dev_anchor_destroy(struct mango_dev_health *health)
 	health->anchor = NULL;
 }
 
-/**
- * mango_dev_health_init() - register the bus every devlink anchor sits on.
- *
- * Return: 0 on success, or the bus_register() error.
- */
 int mango_dev_health_init(void)
 {
 	return bus_register(&mango_dev_bus_type);
 }
 
-/**
- * mango_dev_health_exit() - unregister the anchor bus, after the last unit.
- */
 void mango_dev_health_exit(void)
 {
 	bus_unregister(&mango_dev_bus_type);
@@ -723,6 +626,7 @@ void mango_dev_health_create(struct mango_dev *hw)
 	}
 	health->hw = hw;
 	spin_lock_init(&health->fault_lock);
+	mutex_init(&health->record_lock);
 	INIT_DELAYED_WORK(&health->recover_work, mango_dev_recover_work_fn);
 	health->recover_window = jiffies;
 
@@ -778,11 +682,6 @@ void mango_dev_health_destroy(struct mango_dev *hw)
 	if (!health)
 		return;
 
-	/*
-	 * Unregister before cancelling. A netlink recover can queue
-	 * recover_work while the instance is still registered, and a cancel
-	 * that ran first would leave that work to run against freed storage.
-	 */
 	devlink_unregister(health->devlink);
 	cancel_delayed_work_sync(&health->recover_work);
 	if (health->fatal)
@@ -791,21 +690,59 @@ void mango_dev_health_destroy(struct mango_dev *hw)
 	mango_dev_anchor_destroy(health);
 
 	hw->health = NULL;
+	mutex_destroy(&health->record_lock);
 	kfree(health);
 }
 
-void mango_dev_report_health(u16 domain, u8 bus, const char *reason,
+void mango_dev_health_stop(struct mango_dev *hw)
+{
+	struct mango_dev_health *health = hw->health;
+
+	if (!health)
+		return;
+
+	spin_lock(&health->fault_lock);
+	WRITE_ONCE(health->recover_stopped, true);
+	spin_unlock(&health->fault_lock);
+}
+
+void mango_dev_health_cancel(struct mango_dev *hw)
+{
+	if (hw->health)
+		cancel_delayed_work_sync(&hw->health->recover_work);
+}
+
+void mango_dev_health_note(struct mango_dev *hw, const char *reason,
+			   const char *source)
+{
+	struct mango_dev_health_record *rec;
+
+	mutex_lock(&mango_dev_lock);
+	if (hw->health) {
+		rec = &hw->health->record;
+		mutex_lock(&hw->health->record_lock);
+		memset(rec, 0, sizeof(*rec));
+		strscpy(rec->reason, reason, sizeof(rec->reason));
+		strscpy(rec->source, source, sizeof(rec->source));
+		mutex_unlock(&hw->health->record_lock);
+	}
+	mutex_unlock(&mango_dev_lock);
+}
+
+bool mango_dev_report_health(u16 domain, u8 bus, const char *reason,
 			     const struct mango_dev_health_detail *detail)
 {
 	struct mango_dev *hw = mango_dev_find_slot(domain, bus);
 	struct mango_dev_health_record *rec;
 	struct mango_dev_health *health;
+	char msg[MANGO_DEV_REASON_LEN];
 
 	if (!hw || !hw->health || !hw->health->fatal)
-		return;
+		return false;
 
 	health = hw->health;
 	rec = &health->record;
+	mutex_lock(&health->record_lock);
 	memset(rec, 0, sizeof(*rec));
 	strscpy(rec->reason, reason ? reason : "unspecified",
 		sizeof(rec->reason));
@@ -819,12 +756,16 @@ void mango_dev_report_health(u16 domain, u8 bus, const char *reason,
 		rec->code = detail->code;
 		rec->has_code = detail->has_code;
 	}
+	strscpy(msg, rec->reason, sizeof(msg));
+	mutex_unlock(&health->record_lock);
 	mango_dev_fault_arm(health);
-	devlink_health_report(health->fatal, rec->reason, NULL);
+	devlink_health_report(health->fatal, msg,
+			      detail ? (void *)detail->attach : NULL);
+	return true;
 }
 EXPORT_SYMBOL_GPL(mango_dev_report_health);
 
-#else /* CONFIG_NET_DEVLINK */
+#else
 
 int mango_dev_health_init(void)
 {
@@ -847,7 +788,23 @@ void mango_dev_health_destroy(struct mango_dev *hw)
 {
 }
 
+void mango_dev_health_stop(struct mango_dev *hw)
+{
+}
+
+void mango_dev_health_cancel(struct mango_dev *hw)
+{
+}
+
 void mango_dev_budget_clear(struct mango_dev *hw)
+{
+}
+
+void mango_dev_fault_evicted(struct mango_dev *hw)
+{
+}
+
+void mango_dev_fault_settle_evicted(struct mango_dev *hw)
 {
 }
 
@@ -855,10 +812,16 @@ void mango_dev_health_sync(struct mango_dev *hw)
 {
 }
 
-void mango_dev_report_health(u16 domain, u8 bus, const char *reason,
+void mango_dev_health_note(struct mango_dev *hw, const char *reason,
+			   const char *source)
+{
+}
+
+bool mango_dev_report_health(u16 domain, u8 bus, const char *reason,
 			     const struct mango_dev_health_detail *detail)
 {
+	return false;
 }
 EXPORT_SYMBOL_GPL(mango_dev_report_health);
 
-#endif /* CONFIG_NET_DEVLINK */
+#endif

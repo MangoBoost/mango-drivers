@@ -63,9 +63,13 @@ COMPAT_NETDEV_H  := $(call compat-hdr,linux/netdevice.h)
 COMPAT_EVENTFD_H  := $(call compat-hdr,linux/eventfd.h)
 COMPAT_PLATFORM_H := $(call compat-hdr,linux/platform_device.h)
 COMPAT_CLASS_H    := $(call compat-hdr,linux/device/class.h)
+COMPAT_PCI_H      := $(call compat-hdr,linux/pci.h)
 COMPAT_SYSFS_H    := $(call compat-hdr,linux/sysfs.h)
 COMPAT_DEVICE_H   := $(call compat-hdr,linux/device.h)
+COMPAT_DELAY_H    := $(call compat-hdr,linux/delay.h)
+COMPAT_PM_H       := $(call compat-hdr,linux/pm.h)
 COMPAT_DEVLINK_H  := $(call compat-hdr,net/devlink.h)
+COMPAT_UAPI_ETHTOOL_H := $(call compat-hdr,uapi/linux/ethtool.h)
 COMPAT_VIRTIO_CONFIG_H := $(call compat-hdr,linux/virtio_config.h)
 COMPAT_SOCKET_H   := $(call compat-hdr,linux/socket.h)
 COMPAT_SVC_H      := $(call compat-hdr,linux/sunrpc/svc.h)
@@ -98,9 +102,44 @@ ifeq ($(call compat-member-has,read,const struct bin_attribute,$(COMPAT_SYSFS_H)
 MANGO_FLAGS += -DMANGO_COMPAT_BIN_ATTR_READ_CONST
 endif
 
+# attribute_group::bin_attrs holds const struct bin_attribute *const * from
+# v6.16 (the same constification; v6.14-6.15 keep the mutable form beside a
+# bin_attrs_new). Ubuntu jammy and RHEL 9 carry the mutable form.
+ifneq ($(shell grep -Eqs 'const struct bin_attribute[[:space:]]+\*const \*bin_attrs;' $(COMPAT_SYSFS_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_GROUP_BIN_ATTRS_CONST
+endif
+
 # class::devnode takes const struct device * from v6.2 (RHEL 9 backport).
 ifneq ($(shell grep -Fqs 'devnode$(rp)$(lp)const struct device' $(COMPAT_CLASS_H) $(COMPAT_DEVICE_H) && echo y),)
 MANGO_FLAGS += -DMANGO_COMPAT_CLASS_DEVNODE_CONST_DEV
+endif
+
+# --- pci --------------------------------------------------------------
+# struct pci_dev gained pcie_cap_lock in upstream 5e70d0acf082 (2023, "PCI: Add
+# locking to RMW PCI Express Capability Register accessors"); it serializes
+# read-modify-write of Link Control. Backported to stable v6.1.y and to SUSE
+# SLE12-SP5, so probe the member, not a version. Absent on Ubuntu 5.15.0-164,
+# present on 6.8.
+ifneq ($(shell grep -Eqs '^[[:space:]]*spinlock_t[[:space:]]+pcie_cap_lock;' $(COMPAT_PCI_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_PCIE_CAP_LOCK
+endif
+
+# --- power management -------------------------------------------------
+# DEFINE_SIMPLE_DEV_PM_OPS() replaced SIMPLE_DEV_PM_OPS() in v5.17.
+ifneq ($(shell grep -Fqs 'define DEFINE_SIMPLE_DEV_PM_OPS$(lp)' $(COMPAT_PM_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_DEFINE_SIMPLE_DEV_PM_OPS
+endif
+
+# pm_sleep_ptr() added in v5.17.
+ifneq ($(shell grep -Fqs 'define pm_sleep_ptr$(lp)' $(COMPAT_PM_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_PM_SLEEP_PTR
+endif
+
+# --- timers -----------------------------------------------------------
+# usleep_range_state() added in v5.16 (Ubuntu 22.04 5.15.0-191 and RHEL 9.8
+# 5.14.0-687 carry it); the idle sleep's one name across kernels.
+ifneq ($(shell grep -Fqs 'void usleep_range_state$(lp)unsigned long' $(COMPAT_DELAY_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_USLEEP_RANGE_STATE
 endif
 
 # --- netdev -----------------------------------------------------------
@@ -130,6 +169,12 @@ endif
 # which only exists in the new form.
 ifneq ($(shell grep -Fqs 'u64 default_graceful_period;' $(COMPAT_DEVLINK_H) && echo y),)
 MANGO_FLAGS += -DMANGO_COMPAT_DEVLINK_HEALTH_GRACE_IN_OPS
+endif
+
+# --- ethtool ----------------------------------------------------------
+# ETHTOOL_LINK_EXT_STATE_MODULE and its CMIS substate (v5.16).
+ifneq ($(shell grep -Fqs 'ETHTOOL_LINK_EXT_STATE_MODULE,' $(COMPAT_UAPI_ETHTOOL_H) && grep -Fqs 'ETHTOOL_LINK_EXT_SUBSTATE_MODULE_CMIS_NOT_READY' $(COMPAT_UAPI_ETHTOOL_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_ETHTOOL_HAS_LINK_EXT_STATE_MODULE
 endif
 
 # --- virtio -----------------------------------------------------------
@@ -217,4 +262,119 @@ endif
 
 ifneq ($(shell grep -A1 -s 'svc_xprt_destroy_all' $(COMPAT_SVC_XPRT_H) 2>/dev/null | grep -q bool && echo y),)
 MANGO_FLAGS += -DMANGO_COMPAT_SVC_XPRT_DESTROY_ALL_HAS_UNREGISTER
+endif
+
+# =====================================================================
+# Probes for mango_core and mango_aux/net.  Nothing under src/mango_mgmt
+# tests these flags; the headers that use them (device_link.h, timer.h,
+# mm.h, interrupt.h, u64_stats.h, ethtool.h, the netdev.h and devlink.h
+# additions) ship for the drivers that bind to the management driver.
+# =====================================================================
+
+COMPAT_MM_H        := $(call compat-hdr,linux/mm.h)
+COMPAT_MM_TYPES_H  := $(call compat-hdr,linux/mm_types.h)
+COMPAT_SCHED_MM_H  := $(call compat-hdr,linux/sched/mm.h)
+COMPAT_WORKQUEUE_H := $(call compat-hdr,linux/workqueue.h)
+COMPAT_TIMER_H     := $(call compat-hdr,linux/timer.h)
+COMPAT_U64_STATS_H := $(call compat-hdr,linux/u64_stats_sync.h)
+COMPAT_INTR_H      := $(call compat-hdr,linux/interrupt.h)
+COMPAT_ETHTOOL_H   := $(call compat-hdr,linux/ethtool.h)
+
+# --- mm ---------------------------------------------------------------
+# VMA list -> maple tree (v6.1; RHEL 9.5 backported it).
+ifneq ($(shell grep -Fqs 'struct maple_tree mm_mt;' $(COMPAT_MM_TYPES_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_MM_HAS_MAPLE_TREE
+endif
+
+# get_user_pages_remote(): the vmas arg was dropped in v6.5 (RHEL keeps vmas
+# through 9.5).
+ifeq ($(call compat-decl-has,long get_user_pages_remote,vmas,$(COMPAT_MM_H)),y)
+MANGO_FLAGS += -DMANGO_COMPAT_GUP_REMOTE_TAKES_VMAS
+endif
+
+# mm_get_unmapped_area(): added v6.10 with an mm arg (RHEL 9.7); the mm
+# arg was dropped again in v7.0.
+ifneq ($(shell grep -Fqs 'mm_get_unmapped_area$(lp)' $(COMPAT_SCHED_MM_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_MM_GET_UNMAPPED_AREA
+endif
+ifneq ($(shell grep -Fqs 'mm_get_unmapped_area$(lp)struct mm_struct' $(COMPAT_SCHED_MM_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_MM_GET_UNMAPPED_AREA_TAKES_MM
+endif
+
+# --- driver core ------------------------------------------------------
+# device_link_wait_removal() (v6.9, 0462c56c290a; stable backports) flushes
+# the device_link_wq that link release runs on from then. Before it the
+# release runs on system_long_wq.
+ifneq ($(shell grep -Fqs 'void device_link_wait_removal$(lp)void$(rp)' $(COMPAT_DEVICE_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_DEVICE_LINK_WAIT_REMOVAL
+endif
+
+# __flush_workqueue() (v5.19): flush_workqueue() became a macro that warns
+# when given a system workqueue.
+ifneq ($(shell grep -Fqs 'void __flush_workqueue$(lp)struct workqueue_struct' $(COMPAT_WORKQUEUE_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS___FLUSH_WORKQUEUE
+endif
+
+# --- timers -----------------------------------------------------------
+# from_timer() renamed timer_container_of() in v6.16 (RHEL 9.8 / 10.2).
+ifneq ($(shell grep -Fqs 'timer_container_of$(lp)' $(COMPAT_TIMER_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_TIMER_CONTAINER_OF
+endif
+
+# timer_delete() (v6.2+); del_timer() was removed in v6.15.
+ifneq ($(shell grep -Fqs 'timer_delete$(lp)struct timer_list' $(COMPAT_TIMER_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_TIMER_DELETE
+endif
+
+# --- stats / irq ------------------------------------------------------
+# u64_stats_fetch_begin_irq()/retry_irq() dropped in v6.3.
+ifneq ($(shell grep -Fqs 'u64_stats_fetch_begin_irq$(lp)' $(COMPAT_U64_STATS_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_U64_STATS_FETCH_BEGIN_IRQ
+endif
+
+# irq_set_affinity_and_hint()/irq_update_affinity_hint() (v5.17) replaced
+# the deprecated irq_set_affinity_hint().
+ifneq ($(shell grep -Fqs 'irq_set_affinity_and_hint$(lp)' $(COMPAT_INTR_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_IRQ_SET_AFFINITY_AND_HINT
+endif
+
+# --- netdev -----------------------------------------------------------
+# dev_addr_mod() (v5.17): net_device::dev_addr became const.
+ifneq ($(shell grep -Fqs 'dev_addr_mod$(lp)struct net_device' $(COMPAT_NETDEV_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_DEV_ADDR_MOD
+endif
+
+# netif_napi_add_weight()/netif_napi_add_tx_weight() exist from v5.19.
+ifneq ($(shell grep -Fqs 'netif_napi_add_weight$(lp)' $(COMPAT_NETDEV_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_NETIF_NAPI_ADD_WEIGHT
+endif
+
+# ndo_get_devlink_port removed in v6.2 (SET_NETDEV_DEVLINK_PORT era).
+ifneq ($(shell grep -Fqs '$(lp)*ndo_get_devlink_port$(rp)$(lp)' $(COMPAT_NETDEV_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_NDO_GET_DEVLINK_PORT
+endif
+# ('#' would be eaten as a comment by GNU Make <= 4.2 inside $(shell))
+ifneq ($(shell grep -Fqs 'define SET_NETDEV_DEVLINK_PORT' $(COMPAT_NETDEV_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_SET_NETDEV_DEVLINK_PORT
+endif
+
+# --- devlink ----------------------------------------------------------
+# devl_nested_devlink_set() (v6.7, c5e1bf8a51cf) links an aux device's
+# instance under its PCI function's instance.
+ifneq ($(shell grep -Fqs 'int devl_nested_devlink_set$(lp)' $(COMPAT_DEVLINK_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_HAS_DEVL_NESTED_DEVLINK_SET
+endif
+
+# --- ethtool ----------------------------------------------------------
+# get_rxfh takes struct ethtool_rxfh_param (v6.8; RHEL backports vary).
+ifneq ($(shell grep -Fqs 'struct ethtool_rxfh_param' $(COMPAT_ETHTOOL_H) && echo y),)
+MANGO_FLAGS += -DMANGO_COMPAT_GET_RXFH_TAKES_PARAM
+endif
+# ethtool_ops::get_link_ext_stats, link_down_events (v6.2).
+ifeq ($(call compat-member-has,get_link_ext_stats,ethtool_link_ext_stats,$(COMPAT_ETHTOOL_H)),y)
+MANGO_FLAGS += -DMANGO_COMPAT_ETHTOOL_HAS_LINK_EXT_STATS
+endif
+# get_fec_stats takes a FEC histogram (v6.18).
+ifeq ($(call compat-member-has,get_fec_stats,ethtool_fec_hist,$(COMPAT_ETHTOOL_H)),y)
+MANGO_FLAGS += -DMANGO_COMPAT_FEC_STATS_TAKES_HIST
 endif

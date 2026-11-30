@@ -1,64 +1,31 @@
-/**
+/*
  * Copyright (c) 2023 Advanced Micro Devices, Inc. All rights reserved.
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
  * SPDX-License-Identifier: MIT
- *
- * This header file contains definitions for the internal ring buffer implementation.
- *
- * @file gcq_ring.h
- *
  */
 
 #ifndef _GCQ_RING_H_
 #define _GCQ_RING_H_
 
-/******************************************************************************/
-/* Structs                                                                    */
-/******************************************************************************/
-
-/**
- * @struct  GCQ_HEADER_TYPE
- *
- * @brief   The internal header format which is sent by the producer first
- *          to allow syncing with the consumer. Note the format is kept the
- *          same as original implementation to allow backwards compatability.
- *
- */
 struct GCQ_HEADER_TYPE {
-	uint32_t ulHdrMagic; /* Always the first member */
+	uint32_t ulHdrMagic;
 	uint32_t ulHdrVersion;
 
-	/* SQ and CQ share the same num of slots. */
 	uint32_t ulHdrSlotNum;
 	uint32_t ulHdrSQOffset;
 	uint32_t ulHdrSQSlotSize;
 	uint32_t ulHdrCQOffset;
-	/* CQ slot size and format is tied to GCQ version. */
 
-	/*
-     * Consumed pointer for both SQ and CQ are here since they don't generate interrupt,
-     * so no need to be a register.
-     */
 	uint32_t ulHdrSQConsumed;
 	uint32_t ulHdrCQConsumed;
 	uint32_t ulHdrFlags;
 
-	/*
-     * On some platforms, there is no dedicated producer pointer register. We can use
-     * below in-mem version to communicate b/w the peers.
-     */
 	uint32_t ulHdrSQProduced;
 	uint32_t ulHdrCQProduced;
 };
 
-/**
- * @struct  GCQ_RING_TYPE
- *
- * @brief   Instance of an GCQ_RING_TYPE, used to model the ring buffer
- *
- */
 struct GCQ_RING_TYPE {
-	struct GCQ_INSTANCE_TYPE *pxGCQInstance; /* pointing back to parent q */
+	struct GCQ_INSTANCE_TYPE *pxGCQInstance;
 	uint32_t ulRingSlotNum;
 	uint32_t ulRingSlotSize;
 	uint32_t ulRingProduced;
@@ -68,25 +35,6 @@ struct GCQ_RING_TYPE {
 	uint64_t ullRingSlotAddr;
 };
 
-/******************************************************************************/
-/* Static Function Declarations                                               */
-/******************************************************************************/
-
-/**
- *
- * @brief    Initialise an instance of the ring buffer
- *
- * @param    pxGCQInstance is the pointer to the parent GCQ instance
- * @param    pxRing is the ring buffer instance to be populated
- * @param    ullProducedAddr is the producer address
- * @param    ullConsumedAddr is the consumer address
- * @param    ullSlotAddr is the slot address
- * @param    ulSlotNum is the number of slots
- * @param    ulSlotSize is the slot size
- *
- * @return   N/A
- *
- */
 static inline void
 prvvGCQInitRing(const struct GCQ_INSTANCE_TYPE *pxGCQInstance,
 		struct GCQ_RING_TYPE *pxRing, uint64_t ullProducedAddr,
@@ -111,17 +59,6 @@ prvvGCQInitRing(const struct GCQ_INSTANCE_TYPE *pxGCQInstance,
 	GCQ_DEBUG("Slot Num:%ld\r\n", ulSlotNum);
 }
 
-/**
- *
- * @brief    Calculate and return the size of the ring buffer being used
- *
- * @param    ulNumSlots id the number of slots
- * @param    ulSQSlotSize is the SQ slot size
- * @param    ulCQSlotSize is the CQ slot size
- *
- * @return   The calculated ring length based on number of slots & CQ/SQ slot size
- *
- */
 static inline uint32_t prvulGCQRingLen(uint32_t ulNumSlots,
 				       uint32_t ulSQSlotSize,
 				       uint32_t ulCQSlotSize)
@@ -130,20 +67,6 @@ static inline uint32_t prvulGCQRingLen(uint32_t ulNumSlots,
 		(ulNumSlots * (ulSQSlotSize + ulCQSlotSize)));
 }
 
-/**
- *
- * @brief    Copy data to the ring buffer
- *
- * @param    pxGCQIOAccess is the bound in memory/register access functions
- * @param    pucBuffer is the byte buffer containing the data to write
- * @param    ullDestAddr is the destination address within the ring buffer
- * @param    ulLen is the length of data to write
- *
- * @return   N/A
- *
- * @note     Ring buffer accesses are memory only
- *
- */
 static inline void prvvGCQCopyToRing(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 				     uint8_t *pucBuffer, uint64_t ullDestAddr,
 				     uint32_t ulLen)
@@ -161,20 +84,6 @@ static inline void prvvGCQCopyToRing(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 	}
 }
 
-/**
- *
- * @brief    Copy data from the ring buffer
- *
- * @param    pxGCQIOAccess is the bound in memory/register access functions
- * @param    pucBuffer is the the byte buffer to be populated
- * @param    ullSrcAddr is the src address within the ring buffer
- * @param    ulLen is the length of data to be read
- *
- * @return   N/A
- *
- * @note     Ring buffer accesses are memory only
- *
- */
 static inline void prvvGCQCopyFromRing(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 				       uint8_t *pucBuffer, uint64_t ullSrcAddr,
 				       uint32_t ulLen)
@@ -192,19 +101,6 @@ static inline void prvvGCQCopyFromRing(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 	}
 }
 
-/**
- *
- * @brief    Read a value from the producer tail pointer register
- *
- * @param    pxGCQIOAccess is the bound in memory/register access functions
- * @param    xGCQFlags is the supported driver flags
- * @param    pxRing is the ring buffer instance
- *
- * @return   N/A
- *
- * @note     Supports double read and in memory feature flags
- *
- */
 static inline void
 prvvGCQRingReadProduced(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 			GCQ_FLAGS_TYPE xGCQFlags, struct GCQ_RING_TYPE *pxRing)
@@ -224,19 +120,6 @@ prvvGCQRingReadProduced(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 	}
 }
 
-/**
- *
- * @brief    Write a value to the producer tail pointer register
- *
- * @param    pxGCQIOAccess is the bound in memory/register access functions
- * @param    xGCQFlags is the supported driver flags
- * @param    pxRing is the ring buffer instance
- *
- * @return   N/A
- *
- * @note     Supports in memory feature flags
- *
- */
 static inline void
 prvvGCQRingWriteProduced(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 			 GCQ_FLAGS_TYPE xGCQFlags,
@@ -252,18 +135,6 @@ prvvGCQRingWriteProduced(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 						 pxRing->ulRingProduced));
 }
 
-/**
- *
- * @brief    Read a value from the consumer tail pointer register
- *
- * @param    pxGCQIOAccess is the bound in memory/register access functions
- * @param    pxRing is the ring buffer instance
- *
- * @return   N/A
- *
- * @note     Supports double read and in memory feature flags
- *
- */
 static inline void
 prvvGCQRingReadConsumed(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 			GCQ_FLAGS_TYPE xGCQFlags, struct GCQ_RING_TYPE *pxRing)
@@ -284,19 +155,6 @@ prvvGCQRingReadConsumed(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 	}
 }
 
-/**
- *
- * @brief    Write a value from the consumer tail pointer register
- *
- * @param    pxGCQIOAccess is the bound in memory/register access functions
- * @param    xGCQFlags is the supported driver flags
- * @param    pxRing is the ring buffer instance
- *
- * @return   N/A
- *
- * @note     Supports in memory feature flags
- *
- */
 static inline void
 prvvGCQRingWriteConsumed(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 			 GCQ_FLAGS_TYPE xGCQFlags,
@@ -312,15 +170,6 @@ prvvGCQRingWriteConsumed(const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 						 pxRing->ulRingConsumed));
 }
 
-/**
- *
- * @brief    Checks if the ring buffer is full
- *
- * @param    pxRing is the ring buffer instance
- *
- * @return   Returns 0 is buffer is not full
- *
- */
 static inline uint32_t prvucGCQRingIsFull(const struct GCQ_RING_TYPE *pxRing)
 {
 	gcq_assert(pxRing);
@@ -328,30 +177,12 @@ static inline uint32_t prvucGCQRingIsFull(const struct GCQ_RING_TYPE *pxRing)
 		pxRing->ulRingSlotNum);
 }
 
-/**
- *
- * @brief    Checks if the ring buffer is empty
- *
- * @param    pxRing is the ring buffer instance
- *
- * @return   Returns 0 is buffer is empty
- *
- */
 static inline uint32_t prvucGCQRingIsEmpty(const struct GCQ_RING_TYPE *pxRing)
 {
 	gcq_assert(pxRing);
 	return (pxRing->ulRingProduced == pxRing->ulRingConsumed);
 }
 
-/**
- *
- * @brief    Returns the current producer slot address
- *
- * @param    pxRing is the ring buffer instance
- *
- * @return   The slot address
- *
- */
 static inline uint64_t
 prvullGCQRingGetSlotPtrProduced(const struct GCQ_RING_TYPE *pxRing)
 {
@@ -361,15 +192,6 @@ prvullGCQRingGetSlotPtrProduced(const struct GCQ_RING_TYPE *pxRing)
 			(pxRing->ulRingProduced & (pxRing->ulRingSlotNum - 1)));
 }
 
-/**
- *
- * @brief    Returns the current consumer slot address
- *
- * @param    pxRing is the ring buffer instance
- *
- * @return   The slot address
- *
- */
 static inline uint64_t
 prvullGCQRingGetSlotPtrConsumed(const struct GCQ_RING_TYPE *pxRing)
 {
@@ -379,4 +201,4 @@ prvullGCQRingGetSlotPtrConsumed(const struct GCQ_RING_TYPE *pxRing)
 			(pxRing->ulRingConsumed & (pxRing->ulRingSlotNum - 1)));
 }
 
-#endif /* _GCQ_RING_H_ */
+#endif

@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * vring_host.c - The device side of a split virtio ring, for the console.
- *
- * See vring_host.h for what this is and is not. The ring lives in kernel
- * memory the driver side allocated (vring_create_virtqueue()), so every
- * access is a plain load or store behind the barriers the specification
- * asks for; there is no user memory and no IOTLB here.
- *
  * Derived from the kernel-address path of drivers/vhost/vringh.c (GPL-2.0).
  *
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
@@ -21,12 +14,10 @@
 
 #include "vring_host.h"
 
-/* The features this implementation would misread a ring under. */
 #define MANGO_MGMT_VRH_UNSUPPORTED                                             \
 	(BIT_ULL(VIRTIO_RING_F_INDIRECT_DESC) |                                \
 	 BIT_ULL(VIRTIO_RING_F_EVENT_IDX) | BIT_ULL(VIRTIO_F_RING_PACKED))
 
-/* A malformed ring is the driver's bug, not ours: say so, once in a while. */
 #define vrh_bad(fmt, ...)                                                      \
 	pr_err_ratelimited("mango_mgmt vring_host: " fmt "\n", ##__VA_ARGS__)
 
@@ -65,7 +56,6 @@ int mango_mgmt_vrh_init(struct mango_mgmt_vrh *vrh, u64 features,
 	return 0;
 }
 
-/* The head of the next available chain, or the ring size if there is none. */
 static int vrh_get_head(struct mango_mgmt_vrh *vrh)
 {
 	const struct vring *vr = &vrh->vring;
@@ -75,7 +65,6 @@ static int vrh_get_head(struct mango_mgmt_vrh *vrh)
 	if (avail_idx == vrh->last_avail_idx)
 		return vr->num;
 
-	/* Read the entry only after the driver's publish of the index. */
 	virtio_rmb(true);
 
 	head = vrh_get16(vrh,
@@ -101,8 +90,6 @@ static int vrh_kiov_add(struct mango_mgmt_kiov *kiov, u64 addr, u32 len)
 	return 0;
 }
 
-/* Walk the chain from @i into the kiovs. Readable segments must all come
- * before writable ones (virtio 1.x, 2.7.4). */
 static int vrh_walk(struct mango_mgmt_vrh *vrh, u16 i,
 		    struct mango_mgmt_kiov *riov, struct mango_mgmt_kiov *wiov)
 {
@@ -204,7 +191,6 @@ void mango_mgmt_vrh_complete(struct mango_mgmt_vrh *vrh, u16 head, u32 len)
 	WRITE_ONCE(elem->id, __cpu_to_virtio32(vrh->little_endian, head));
 	WRITE_ONCE(elem->len, __cpu_to_virtio32(vrh->little_endian, len));
 
-	/* The entry is in place before the index says so. */
 	virtio_wmb(true);
 
 	vrh->used_idx++;
@@ -215,8 +201,6 @@ bool mango_mgmt_vrh_need_notify(struct mango_mgmt_vrh *vrh)
 {
 	u16 flags;
 
-	/* Our used index is out before we look at the driver's flag; the
-	 * driver orders its flag write before its re-check of used->idx. */
 	virtio_mb(true);
 
 	flags = vrh_get16(vrh, &vrh->vring.avail->flags);

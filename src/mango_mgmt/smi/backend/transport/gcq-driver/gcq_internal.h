@@ -1,12 +1,7 @@
-/**
+/*
  * Copyright (c) 2023 Advanced Micro Devices, Inc. All rights reserved.
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
  * SPDX-License-Identifier: MIT
- *
- * This header file contains private definitions for the GCQ driver.
- *
- * @file gcq_internal.h
- *
  */
 
 #ifndef _GCQ_INTERNAL_H_
@@ -23,10 +18,6 @@
 #include "gcq_features.h"
 #include "gcq_version.h"
 #include "gcq_ring.h"
-
-/*****************************************************************************/
-/* Defines                                                                   */
-/*****************************************************************************/
 
 #define GCQ_TRUE (1)
 #define GCQ_FALSE (0)
@@ -56,24 +47,8 @@ static const char *const pcGCQInterruptModeStr[] = {
 	GCQ_INTERRUPT_MODE_NAME_ENTRY(INTERRUPT_REG)
 };
 
-/******************************************************************************/
-/* Structs                                                                    */
-/******************************************************************************/
-
-/**
- * @struct GCQ_RING_TYPE
- *
- * @brief  Forward declaration of GCQ_RING_TYPE, used to model the ring buffer.
- *
- */
 struct GCQ_RING_TYPE;
 
-/**
- * @struct  GCQ_TYPE
- *
- * @brief   Instance of an GCQ_TYPE, used to model the GCQ IP Block.
- *
- */
 typedef struct GCQ_INSTANCE_TYPE {
 	uint32_t ulUpperFirewall;
 	int iInitialised;
@@ -100,4 +75,4 @@ typedef struct GCQ_INSTANCE_TYPE {
 
 } GCQ_INSTANCE_TYPE;
 
-#endif /* _GCQ_INTERNAL_H_ */
+#endif

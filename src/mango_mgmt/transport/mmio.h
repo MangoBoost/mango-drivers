@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module - MMIO transport
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 

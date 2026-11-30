@@ -1,15 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost VirtIO Custom Transport - virtio-console (SoC only)
- *
- * Registers a virtio-console device with the kernel, bridging the SoC's
- * hvc0 to a TCP listener on the term_port module parameter.  The Host
- * connects through socket_tty.c.
- *
- * Also contains the virtio transport plumbing (config ops, virtqueue
- * creation, taking over the device side of each ring). The ring code itself
- * is vring_host.c.
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -38,8 +28,6 @@
 #include "pa-kiov.h"
 #include "vring_host.h"
 
-/* ===== Virtio internals (private to this file) ===== */
-
 #define MANGO_MGMT_VIRTIO_VQ_MAX 2
 #define MANGO_MGMT_VIRTIO_NUM_DESCS 256
 
@@ -55,7 +43,7 @@ struct mango_mgmt_ring {
 };
 
 struct mango_mgmt_virtio_dev {
-	struct virtio_device vdev; /* must be first */
+	struct virtio_device vdev;
 	struct mango_mgmt_dev *mgmt_dev;
 
 	void *config_space;
@@ -83,21 +71,15 @@ struct mango_mgmt_virtio_dev {
 	struct task_struct *tx_produce_thread;
 };
 
-/* find_vqs() takes struct virtqueue_info[] from v6.11. */
 #ifdef MANGO_COMPAT_HAS_VIRTQUEUE_INFO
 #define USE_NEW_VIRTIO_API
 #endif
 
-/* Console bridge port — Host term.c connects here */
-
 #define MANGO_CONSOLE_BUF_SIZE 4096
 
-/* virtio-console config defaults */
 #define MANGO_CONSOLE_COLS 80
 #define MANGO_CONSOLE_ROWS 25
 #define MANGO_CONSOLE_MAX_PORTS 1
-
-/* ===== Virtio Config Operations ===== */
 
 static u64 mango_virtio_get_features(struct virtio_device *vdev)
 {
@@ -138,7 +120,6 @@ static void mango_virtio_set_config(struct virtio_device *vdev,
 	if (!mvdev->config_space || offset + len > mvdev->config_space_len)
 		return;
 
-	/* Console has no config write restrictions */
 	memcpy((u8 *)mvdev->config_space + offset, buf, len);
 }
 
@@ -171,7 +152,6 @@ static void mango_virtio_set_status(struct virtio_device *vdev, u8 status)
 	}
 }
 
-/* Wakes the per-VQ kthread when the guest adds descriptors. */
 static bool mango_virtio_notify(struct virtqueue *vq)
 {
 	struct mango_mgmt_virtio_dev *mvdev =
@@ -193,10 +173,6 @@ static void mango_virtio_vrh_notify(struct mango_mgmt_vrh *vrh)
 	vring_interrupt(0, mvrh->vq);
 }
 
-/* ===== Virtqueue Creation ===== */
-
-/* Tear down whatever create_vqs built, for the virtio core's del_vqs and for
- * create_vqs' own unwind: a ring and its kiov come and go together. */
 static void mango_virtio_del_vqs(struct virtio_device *vdev)
 {
 	struct mango_mgmt_virtio_dev *mvdev =
@@ -228,8 +204,6 @@ static int mango_virtio_create_vqs(struct virtio_device *vdev,
 		struct mango_mgmt_ring *ring = &mvdev->vrh[i];
 		const struct vring *vring;
 
-		/* Both sides live in this kernel, so weak (SMP) barriers are
-		 * the right ones; no per-buffer context, no shrinking. */
 		vqs[i] = vring_create_virtqueue(
 			i, MANGO_MGMT_VIRTIO_NUM_DESCS, PAGE_SIZE, vdev, true,
 			false, false, mango_virtio_notify,
@@ -268,7 +242,6 @@ static int mango_virtio_find_vqs(struct virtio_device *vdev, unsigned int nvqs,
 				 struct virtqueue_info *vqs_info,
 				 struct irq_affinity *desc_affinity)
 {
-	/* Unpack vqs_info into the legacy callback/names form */
 	void (**cbs)(struct virtqueue *) = NULL;
 	const char **names = NULL;
 	int i, ret;
@@ -301,7 +274,7 @@ static int mango_virtio_find_vqs(struct virtio_device *vdev, unsigned int nvqs,
 	return mango_virtio_create_vqs(vdev, nvqs, vqs, callbacks, names);
 }
 
-#endif /* USE_NEW_VIRTIO_API */
+#endif
 
 static const struct virtio_config_ops mango_virtio_config_ops = {
 	.get_features = mango_virtio_get_features,
@@ -314,8 +287,6 @@ static const struct virtio_config_ops mango_virtio_config_ops = {
 	.find_vqs = mango_virtio_find_vqs,
 	.del_vqs = mango_virtio_del_vqs,
 };
-
-/* ===== Device Lifecycle ===== */
 
 static void mango_virtio_dev_destroy(struct kref *kref)
 {
@@ -338,8 +309,6 @@ static void mango_virtio_dev_release(struct device *dev)
 	kref_put(&mvdev->kref, mango_virtio_dev_destroy);
 }
 
-/* ===== TCP Bridge: listen + accept ===== */
-
 static int mango_console_listen(struct mango_mgmt_virtio_dev *mvdev)
 {
 	struct sockaddr_in addr;
@@ -353,7 +322,6 @@ static int mango_console_listen(struct mango_mgmt_virtio_dev *mvdev)
 
 	sock_set_reuseaddr(listen_sock->sk);
 
-	/* Bind to MPIPE interface only — not exposed on other SoC NICs */
 	{
 		struct net_device *ndev =
 			mango_mgmt_mpipe_get_netdev(mvdev->mgmt_dev);
@@ -419,8 +387,6 @@ static void mango_console_disconnect(struct mango_mgmt_virtio_dev *mvdev)
 	dev_info(mvdev->mgmt_dev->dev, "Console: Host disconnected\n");
 }
 
-/* ===== Console Kthreads ===== */
-
 static int mango_virtio_wait_ready(struct mango_mgmt_virtio_dev *mvdev)
 {
 	wait_event_interruptible(mvdev->ready_wq,
@@ -429,7 +395,11 @@ static int mango_virtio_wait_ready(struct mango_mgmt_virtio_dev *mvdev)
 	return kthread_should_stop() ? -EINTR : 0;
 }
 
-/* RX kthread: network → guest */
+static void mango_console_park(struct mango_mgmt_virtio_dev *mvdev)
+{
+	wait_event_interruptible(mvdev->ready_wq, kthread_should_stop());
+}
+
 static int mango_console_rx_kthread(void *data)
 {
 	struct mango_mgmt_virtio_dev *mvdev = data;
@@ -444,16 +414,13 @@ static int mango_console_rx_kthread(void *data)
 		return 0;
 
 	scratch = kmalloc(MANGO_CONSOLE_BUF_SIZE, GFP_KERNEL);
-	if (!scratch)
-		return -ENOMEM;
-
-	ret = mango_console_listen(mvdev);
+	ret = scratch ? mango_console_listen(mvdev) : -ENOMEM;
 	if (ret) {
-		kfree(scratch);
-		return kthread_should_stop() ? 0 : ret;
+		dev_err(mvdev->mgmt_dev->dev, "Console: RX not serving (%d)\n",
+			ret);
+		goto park;
 	}
 
-	/* Outer loop: accept a client, serve it, re-accept on disconnect */
 	while (!kthread_should_stop()) {
 		ret = mango_console_accept(mvdev);
 		if (ret) {
@@ -463,7 +430,6 @@ static int mango_console_rx_kthread(void *data)
 			continue;
 		}
 
-		/* Inner loop: bridge network → guest for this client */
 		while (!kthread_should_stop()) {
 			struct msghdr msg = { .msg_flags = 0 };
 			struct kvec iov;
@@ -505,7 +471,7 @@ static int mango_console_rx_kthread(void *data)
 					       1, iov.iov_len, 0);
 			if (recvd <= 0) {
 				mango_mgmt_vrh_abandon(vrh);
-				break; /* client disconnected */
+				break;
 			}
 
 			copied = mango_mgmt_pa_kiov_from_buf(kiov, scratch,
@@ -519,11 +485,12 @@ static int mango_console_rx_kthread(void *data)
 		mango_console_disconnect(mvdev);
 	}
 
+park:
 	kfree(scratch);
+	mango_console_park(mvdev);
 	return 0;
 }
 
-/* TX kthread: guest → network */
 static int mango_console_tx_kthread(void *data)
 {
 	struct mango_mgmt_virtio_dev *mvdev = data;
@@ -538,10 +505,9 @@ static int mango_console_tx_kthread(void *data)
 
 	scratch = kmalloc(MANGO_CONSOLE_BUF_SIZE, GFP_KERNEL);
 	if (!scratch)
-		return -ENOMEM;
+		goto park;
 
 	while (!kthread_should_stop()) {
-		/* Wait for RX kthread to accept a TCP connection */
 		wait_event_interruptible(
 			mvdev->bridge_wq,
 			kthread_should_stop() ||
@@ -549,7 +515,6 @@ static int mango_console_tx_kthread(void *data)
 		if (kthread_should_stop())
 			break;
 
-		/* Inner loop: bridge guest → network for this client */
 		while (!kthread_should_stop() &&
 		       atomic_read(&mvdev->bridge_connected)) {
 			int ret;
@@ -604,14 +569,13 @@ static int mango_console_tx_kthread(void *data)
 					   copied) < 0)
 				break;
 		}
-		/* Client disconnected — loop back and wait for next */
 	}
 
+park:
 	kfree(scratch);
+	mango_console_park(mvdev);
 	return 0;
 }
-
-/* ===== Init / Cleanup ===== */
 
 int mango_mgmt_term_server_init(struct mango_mgmt_dev *mgmt_dev)
 {
@@ -639,7 +603,6 @@ int mango_mgmt_term_server_init(struct mango_mgmt_dev *mgmt_dev)
 	init_waitqueue_head(&mvdev->bridge_wq);
 	atomic_long_set(&mvdev->rx_dropped, 0);
 
-	/* Config space */
 	mvdev->config_space =
 		kzalloc(sizeof(struct virtio_console_config), GFP_KERNEL);
 	if (!mvdev->config_space) {
@@ -654,7 +617,6 @@ int mango_mgmt_term_server_init(struct mango_mgmt_dev *mgmt_dev)
 	cfg->max_nr_ports = MANGO_CONSOLE_MAX_PORTS;
 	cfg->emerg_wr = 1;
 
-	/* Register virtio device */
 	mvdev->vdev.id.device = VIRTIO_ID_CONSOLE;
 	mvdev->vdev.id.vendor = 0x1af4;
 	mvdev->vdev.config = &mango_virtio_config_ops;
@@ -672,7 +634,6 @@ int mango_mgmt_term_server_init(struct mango_mgmt_dev *mgmt_dev)
 	mvdev->status = VIRTIO_CONFIG_S_ACKNOWLEDGE;
 	mgmt_dev->mgmt.term = mvdev;
 
-	/* Start kthreads */
 	mvdev->rx_dispatch_thread =
 		kthread_run(mango_console_rx_kthread, mvdev,
 			    "mango_mgmt_con_rx/%d", mgmt_dev->mgmt.devid);
@@ -711,7 +672,6 @@ void mango_mgmt_term_server_exit(struct mango_mgmt_dev *mgmt_dev)
 	mgmt_dev->mgmt.term = NULL;
 	atomic_set(&mvdev->device_ready, 0);
 
-	/* Shutdown sockets to unblock kthreads */
 	if (mvdev->bridge_sock)
 		kernel_sock_shutdown(mvdev->bridge_sock, SHUT_RDWR);
 	if (mvdev->bridge_listen_sock)
@@ -721,7 +681,6 @@ void mango_mgmt_term_server_exit(struct mango_mgmt_dev *mgmt_dev)
 	wake_up_all(&mvdev->vq_wq[MANGO_MGMT_VIRTIO_RX]);
 	wake_up_all(&mvdev->vq_wq[MANGO_MGMT_VIRTIO_TX]);
 
-	/* Stop kthreads */
 	if (mvdev->rx_dispatch_thread) {
 		kthread_stop(mvdev->rx_dispatch_thread);
 		mvdev->rx_dispatch_thread = NULL;
@@ -731,7 +690,6 @@ void mango_mgmt_term_server_exit(struct mango_mgmt_dev *mgmt_dev)
 		mvdev->tx_produce_thread = NULL;
 	}
 
-	/* Release sockets (safe — kthreads stopped) */
 	if (mvdev->bridge_sock) {
 		sock_release(mvdev->bridge_sock);
 		mvdev->bridge_sock = NULL;

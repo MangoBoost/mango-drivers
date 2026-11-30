@@ -1,13 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module - Terminal Client (Host only)
- *
- * Wires the /dev/mango-mgmtN chardev to a TCP connection to the SoC
- * console port (1022) via the socket_tty fops-inheritance adapter.
- *
- * The SoC's IP is read from the NAT struct at open time — no
- * pre-allocated sockaddr, no per-device state.
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 

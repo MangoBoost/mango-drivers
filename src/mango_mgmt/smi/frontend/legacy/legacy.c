@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * legacy.c - The legacy surface's row, its face and its module-wide node.
- *
- * The face is worn by every card this surface pairs with, bound or not: the
- * node, the PCI kobject files and the per-card state the ioctls keep.
- *
  * Copyright (c) 2023 - 2025 Advanced Micro Devices, Inc. All rights reserved.
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
  */
 
 #include <linux/device.h>
 #include <linux/fs.h>
-#include <linux/kernel.h> /* sscanf() */
+#include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
@@ -22,8 +17,6 @@
 #include "legacy_hwmon.h"
 #include "legacy_ioctl.h"
 #include "legacy_prims.h"
-#include "legacy_pub.h"
-#include "legacy_qsfp.h"
 #include "legacy_sysfs.h"
 #include "legacy_utils.h"
 #include "smi_node.h"
@@ -32,17 +25,11 @@
 
 #define LEGACY_NODE_MODE (0666)
 
-/**
- * struct pf_dev_application - One user application registered with the driver.
- * @list: Linked list node.
- * @pid: PID struct of the application - safe to store, it is not reused.
- */
 struct pf_dev_application {
 	struct list_head list;
 	struct pid *pid;
 };
 
-/* The one node that is no card, kept for the whole module at minor 0. */
 static struct smi_cdev_struct legacy_global_node;
 
 static int legacy_global_open(struct inode *inode, struct file *filp)
@@ -57,21 +44,20 @@ static const struct file_operations legacy_global_fops = {
 
 static int legacy_module_init(void)
 {
-	int ret = smi_node_create(&legacy_global_node, NULL,
-				  &legacy_global_fops, LEGACY_NODE_MODE);
+	int ret = smi_node_alloc(&legacy_global_node, NULL, &legacy_global_fops,
+				 LEGACY_NODE_MODE);
 
 	if (ret) {
 		PR_ERR("Failed to register character device to the kernel");
 		return ret;
 	}
-	/* Released tools open minor 0 as this node: a surface whose own node
-	 * came first must not take it silently. */
 	if (MINOR(legacy_global_node.cdev_num) != DEFAULT_CDEV_BASEMINOR) {
 		PR_ERR("the global node did not get minor %u",
 		       DEFAULT_CDEV_BASEMINOR);
 		smi_node_destroy(&legacy_global_node);
 		return -EBUSY;
 	}
+	smi_node_announce(&legacy_global_node);
 	return 0;
 }
 
@@ -86,7 +72,6 @@ const struct smi_legacy_prims *smi_legacy_prims(struct pf_dev_struct *pf_dev)
 	return &smi_legacy_v2_prims;
 }
 
-/* App Management */
 int smi_legacy_app_add(struct pf_dev_struct *pf_dev, struct task_struct *task)
 {
 	struct smi_legacy_card *card;
@@ -106,7 +91,6 @@ int smi_legacy_app_add(struct pf_dev_struct *pf_dev, struct task_struct *task)
 		goto done;
 	}
 
-	/* Do nothing if app already exists. */
 	list_for_each_entry (pos, &card->apps, list) {
 		if (pid == pos->pid)
 			goto done;
@@ -123,7 +107,7 @@ int smi_legacy_app_add(struct pf_dev_struct *pf_dev, struct task_struct *task)
 	app->pid = pid;
 	INIT_LIST_HEAD(&app->list);
 	list_add(&app->list, &card->apps);
-	pid = NULL; /* the list holds it now */
+	pid = NULL;
 
 done:
 	put_pid(pid);
@@ -144,7 +128,6 @@ int smi_legacy_app_del(struct pf_dev_struct *pf_dev, struct task_struct *task)
 	mutex_lock(&card->app_lock);
 	pid = get_task_pid(task, PIDTYPE_PID);
 
-	/* Do nothing if app is not in list. */
 	list_for_each_entry_safe (pos, next, &card->apps, list) {
 		if (pid == pos->pid) {
 			put_pid(pos->pid);
@@ -159,7 +142,6 @@ int smi_legacy_app_del(struct pf_dev_struct *pf_dev, struct task_struct *task)
 	return 0;
 }
 
-/* Signal every registered application; the signalled leave the list. */
 static void legacy_leave(struct pf_dev_struct *pf_dev)
 {
 	struct smi_legacy_card *card = smi_legacy_card(pf_dev);
@@ -178,9 +160,6 @@ static void legacy_leave(struct pf_dev_struct *pf_dev)
 	mutex_unlock(&card->app_lock);
 }
 
-/* The legacy UAPI judges a card by its partition tables, so this face reads
- * them wherever a session runs. Only a card still in INIT is judged: one
- * whose tables did not read is INIT_ERROR, one with no record MISSING_INFO. */
 static int legacy_found(struct pf_dev_struct *pf_dev)
 {
 	int ret;
@@ -213,14 +192,8 @@ static int legacy_present(struct pf_dev_struct *pf_dev)
 	mutex_init(&card->fpt_lock);
 	pf_dev->frontend.face_priv = card;
 
-	/* The published cage plane, if this card has one. A card that seats no
-	 * cage leaves the store empty and nothing below notices. */
-	smi_qsfp_attach(pf_dev);
-	smi_legacy_counters_load(pf_dev);
-
 	ret = register_sysfs(pf_dev);
 	if (ret) {
-		smi_qsfp_detach(pf_dev);
 		pf_dev->frontend.face_priv = NULL;
 		devm_kfree(pf_dev->dev, card);
 		return ret;
@@ -242,18 +215,10 @@ static void legacy_unpresent(struct pf_dev_struct *pf_dev)
 	}
 	mutex_unlock(&card->app_lock);
 
-	/* Remove sysfs before forgetting the plane it reads */
 	remove_sysfs(pf_dev);
-	smi_qsfp_detach(pf_dev);
+	smi_fpt_drop(pf_dev, &card->fpt);
 }
 
-/**
- * struct legacy_map - The device map being written.
- * @map: The entries so far.
- * @map_sz: Its size, terminator included.
- * @num_entries: How many.
- * @bus: The bus the asking driver serves.
- */
 struct legacy_map {
 	char *map;
 	int map_sz;
@@ -268,37 +233,22 @@ static void legacy_map_one(struct pf_dev_struct *pf_dev, void *arg)
 	struct device *hwmon;
 	int hwmon_id;
 
-	if (!pf_dev->enabled || (m->bus && pf_dev->dev->bus != m->bus))
+	if (!smp_load_acquire(&pf_dev->enabled) ||
+	    !READ_ONCE(pf_dev->cdev.listed) ||
+	    (m->bus && pf_dev->dev->bus != m->bus))
 		return;
 
-	/* The number hwmon named the device with, -1 while none is bound. */
 	hwmon = smi_frontend_hwmon(pf_dev);
 	if (!hwmon || (sscanf(dev_name(hwmon), "hwmon%d", &hwmon_id) != 1))
 		hwmon_id = -1;
 
-	sprintf(temp, "%s %d %d\n",
-		pf_dev->slot_name, // Generic Slot/UID
+	sprintf(temp, "%s %d %d\n", pf_dev->slot_name,
 		MINOR(pf_dev->cdev.cdev_num), hwmon_id);
 
 	strconcat(&m->map, temp, &m->map_sz);
 	m->num_entries++;
 }
 
-/**
- * create_map_str() - Create a device mapping string.
- * @map_str: Output parameter for the string - must be NULL
- * @map_str_sz: Output parameter for the string size - must be 0
- * @bus_filter: The bus the asking driver serves.
- *
- * Maps BDF numbers to device files. The string:
- *      2
- *      c1:00.0 1 3
- *      21:00.0 2 4
- * says two devices are attached: c1:00.0 has /dev/ami1 and
- * /sys/class/hwmon3, 21:00.0 has /dev/ami2 and /sys/class/hwmon4.
- *
- * Return: 0 or negative error code
- */
 static int create_map_str(char **map_str, int *map_str_sz,
 			  const struct bus_type *bus_filter)
 {
@@ -315,7 +265,6 @@ static int create_map_str(char **map_str, int *map_str_sz,
 
 	smi_pf_dev_for_each(legacy_map_one, &m);
 
-	/* Add number of entries to top of map. */
 	*map_str_sz = 1;
 	*map_str = kzalloc(*map_str_sz, GFP_KERNEL);
 
@@ -331,13 +280,6 @@ static int create_map_str(char **map_str, int *map_str_sz,
 	return SUCCESS;
 }
 
-/**
- * devices_show() - Sysfs read callback for 'devices' attribute.
- * @drv: Driver that this attribute belongs to.
- * @buf: Output character buffer.
- *
- * Return: Number of bytes written to output buffer.
- */
 static ssize_t devices_show(struct device_driver *drv, char *buf)
 {
 	int ret = 0;
@@ -351,7 +293,7 @@ static ssize_t devices_show(struct device_driver *drv, char *buf)
 	if (map_str_sz > PAGE_SIZE) {
 		PR_WARN("Device map string too large for sysfs buffer");
 		map_str_sz = PAGE_SIZE;
-		map_str[PAGE_SIZE - 1] = '\0'; // Ensure termination
+		map_str[PAGE_SIZE - 1] = '\0';
 	}
 
 	ret = sysfs_emit(buf, "%s", map_str);
@@ -360,13 +302,6 @@ static ssize_t devices_show(struct device_driver *drv, char *buf)
 	return ret;
 }
 
-/**
- * version_show() - Sysfs read callback for 'version' attribute.
- * @drv: Driver that this attribute belongs to.
- * @buf: Output character buffer.
- *
- * Return: Number of bytes written to output buffer.
- */
 static ssize_t version_show(struct device_driver *drv, char *buf)
 {
 	return sysfs_emit(buf, "%s\n", GIT_TAG);
@@ -390,7 +325,6 @@ const struct attribute_group smi_legacy_driver_group = {
 	.attrs = legacy_driver_attrs,
 };
 
-/* Every card a newer row does not take. */
 static bool legacy_pairs(const struct pf_dev_struct *pf_dev)
 {
 	return true;

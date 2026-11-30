@@ -1,24 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * mango_dev — thin, mango_core-independent HW-presence layer.
- *
- * Owns an hw-boundary-aware inventory exposed at /sys/class/mango_dev/, so
- * userspace never walks /sys/bus/pci. Transport-agnostic: a mango device is a
- * PCIe function (host, or an SoC behind the card's second PCIe port) or an
- * MMIO platform device (an SoC that enumerates the card from a device tree).
- * Two tiers:
- *
- *   candidate — a mango device present but never registered (never worked as a
- *               mango-device). Discovered without binding by a PCI bus notifier
- *               (vendor 0x1F52) and a platform bus notifier ("mangoboost,*").
- *   member    — a device mango_core registered (worked >= once). PCIe members
- *               group by HW_ID and hold their slot-anchor (upstream bridge) so
- *               the hw survives a fabric death; all MMIO members belong to the
- *               one unit the SoC lives on and group into a single "soc" node.
- *
- * reset (remove the leaves, Secondary Bus Reset, optionally re-enumerate) is a
- * host/PCIe operation, exposed only on PCIe nodes.
- *
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
  */
 #include <linux/module.h>
@@ -30,64 +11,57 @@
 #include <linux/slab.h>
 #include <linux/device.h>
 #include <linux/delay.h>
+#include <linux/pm_runtime.h>
 #include <linux/srcu.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 
 #include <mango_compat/device_class.h>
+#include <mango_compat/pci.h>
 
 #include "mango_dev.h"
 #include "mango_dev_internal.h"
 #include "dev.h"
+#include "smi/smi_name.h"
 #include "transport/pcie.h"
 
 #define MANGO_DEV_VENDOR_ID MANGO_HW_PCI_VENDOR_ID
 #define MANGO_DEV_MAX_BRIDGES 8
 #define MANGO_DEV_MAX_FUNCS 16
-/* After the bus reset the endpoint re-enumerates on a parent-bus rescan,
- * usually within one poll. Poll up to a generous bound rather than assuming a
- * fixed settle. */
 #define MANGO_DEV_RECOVER_POLL_MS 2000
-#define MANGO_DEV_RECOVER_TRIES 30 /* ~60s safety bound; typically 1 poll */
-#define MANGO_DEV_RESET_READY_MS 5000 /* first config access after the reset */
+#define MANGO_DEV_RECOVER_TRIES 30
+#define MANGO_DEV_RESET_READY_MS 5000
 #define MANGO_DEV_REASSERT_MAX 3
 #define MANGO_DEV_REASSERT_EVERY 3
+#define MANGO_DEV_SBR_LINK_DOWN_MS 100
 #define MANGO_DEV_LINK_WAIT_TRIES 150
 #define MANGO_DEV_LINK_WAIT_MS 20
 
-/* Every MMIO mango device the SoC sees is on the one unit it lives on, so they
- * all share this synthetic hw_id -> a single "soc" node. Distinct from a PCIe
- * hw_id (bit 31 set, low bits a BDF). */
 #define MANGO_DEV_MMIO_HWID 0x40000000u
 #define MANGO_DEV_MMIO_NODE "soc"
 #define MANGO_DEV_COMPAT_PREFIX "mangoboost,"
 
 static struct class *mango_dev_class;
-DEFINE_MUTEX(mango_dev_lock); /* guards the two lists + create/destroy seq */
-/* Serializes candidate discovery (notifier vs the init seed) so two callers
- * cannot both device_create() the same bdf (EEXIST WARN / orphan node). Ordered
- * BEFORE mango_dev_lock; the sysfs show() handlers take only mango_dev_lock, so
- * holding this across the sleeping device_create is ABBA-free. */
+DEFINE_MUTEX(mango_dev_lock);
 static DEFINE_MUTEX(mango_dev_discover_lock);
-static LIST_HEAD(mango_dev_list); /* struct mango_dev */
-static LIST_HEAD(mango_dev_cand_list); /* struct mango_dev_cand */
-static const struct mango_dev_reset_ops
-	*mango_dev_reset_ops; /* set by mango_core */
-static const struct mango_dev_card_ops *mango_dev_cards; /* set at init */
-/* Drains in-flight reset dispatches against set_reset_ops(NULL) so a concurrent
- * rmmod mango_core cannot free the ops' text mid-call. */
+static LIST_HEAD(mango_dev_list);
+static LIST_HEAD(mango_dev_cand_list);
+static bool mango_dev_stopping;
+static const struct mango_dev_reset_ops *mango_dev_reset_ops;
+static const struct mango_dev_card_ops *mango_dev_cards;
 DEFINE_STATIC_SRCU(mango_dev_ops_srcu);
 
-/* A recognized-but-unregistered mango function. */
 struct mango_dev_cand {
-	struct list_head node; /* mango_dev_cand_list */
+	struct list_head node;
 	enum mango_dev_xport xport;
 	char id[MANGO_DEV_ID_LEN];
-	u16 vendor; /* PCIe only */
-	u16 device; /* PCIe only */
-	const char *role; /* PCIe only */
-	u16 domain; /* PCIe only */
-	struct pci_dev *bridge; /* ref held; NULL for MMIO */
-	u8 sec_bus; /* PCIe only */
-	struct device *dev; /* /sys/class/mango_dev/<id> */
+	u16 vendor;
+	u16 device;
+	const char *role;
+	u16 domain;
+	struct pci_dev *bridge;
+	u8 sec_bus;
+	struct device *dev;
 };
 
 static void mango_dev_fmt_bdf(struct pci_dev *pdev, char *buf, size_t len)
@@ -97,11 +71,6 @@ static void mango_dev_fmt_bdf(struct pci_dev *pdev, char *buf, size_t len)
 		 PCI_FUNC(pdev->devfn));
 }
 
-/* The /sys/class/mango_dev/<node> name: a PCIe hw is named by its slot --
- * domain:bus of the primary's *secondary bus* (e.g. "0000:2b"), stable across
- * the removable leaf. hw_id carries only the BDF, so the domain is kept
- * alongside it (two units can share a BDF across domains). The single MMIO/SoC
- * hw is a fixed "soc". */
 static void mango_dev_node_name(const struct mango_dev *hw, char *buf,
 				size_t len)
 {
@@ -112,7 +81,6 @@ static void mango_dev_node_name(const struct mango_dev *hw, char *buf,
 			 mango_dev_primary_bus(hw));
 }
 
-/* Resolve a live pci_dev from a "DDDD:BB:SS.F" bdf string (caller puts it). */
 static struct pci_dev *mango_dev_bdf_to_pdev(const char *bdf)
 {
 	unsigned int dom, bus, slot, func;
@@ -122,8 +90,6 @@ static struct pci_dev *mango_dev_bdf_to_pdev(const char *bdf)
 	return pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(slot, func));
 }
 
-/* callers hold mango_dev_lock. hw_id is domain-less, so match on the
- * (domain, hw_id) pair -- two units can share a BDF across PCI domains. */
 static struct mango_dev *mango_dev_find_locked(u16 domain, u32 hw_id)
 {
 	struct mango_dev *hw;
@@ -144,18 +110,6 @@ static struct mango_dev_cand *mango_dev_cand_find_locked(const char *bdf)
 	return NULL;
 }
 
-/**
- * mango_dev_set_present() - flip a member's presence and settle its unit
- * @hw: the unit @f belongs to.
- * @f: the member function.
- * @present: whether it is on the bus now.
- *
- * The only writer of @f->present. The reporter state is derived from the whole
- * roster, and every transition has to settle it. Leaving that to each caller
- * is how a path ends up flipping a member silently.
- *
- * Caller holds mango_dev_lock.
- */
 static void mango_dev_set_present(struct mango_dev *hw,
 				  struct mango_dev_func *f, bool present)
 {
@@ -163,11 +117,6 @@ static void mango_dev_set_present(struct mango_dev *hw,
 	mango_dev_health_sync(hw);
 }
 
-/* If @bdf is an existing member function (any hw), mark it present, settle its
- * unit's health state and return true. Used on discovery so a member
- * re-appearing after a recover/reset (esp. a sibling, which has no driver to
- * re-register) flips back to present rather than being mistaken for an
- * already-tracked entry and left absent. */
 static bool mango_dev_func_mark_present_locked(const char *bdf)
 {
 	struct mango_dev *hw;
@@ -182,8 +131,6 @@ static bool mango_dev_func_mark_present_locked(const char *bdf)
 	return false;
 }
 
-/* Map a mango function to a member role. Data PFs register with "data"
- * explicitly; siblings take the role their driver's ID table states. */
 static const char *mango_dev_role(struct pci_dev *pdev)
 {
 	const struct mango_mgmt_desc *desc = mango_mgmt_pcie_match(pdev);
@@ -191,8 +138,6 @@ static const char *mango_dev_role(struct pci_dev *pdev)
 	return desc ? desc->role : "sib";
 }
 
-/* Add (or refresh) a function on @hw; idempotent by bdf. Caller holds the lock.
- * Takes a reference on @bridge for the new func. */
 static void mango_dev_func_add_locked(struct mango_dev *hw, const char *bdf,
 				      const char *role, struct pci_dev *bridge,
 				      u8 sec_bus)
@@ -201,10 +146,6 @@ static void mango_dev_func_add_locked(struct mango_dev *hw, const char *bdf,
 
 	list_for_each_entry (f, &hw->funcs, node)
 		if (!strcmp(f->id, bdf)) {
-			/* Refresh identity: a data PF first seen via the notifier
-			 * is absorbed with the default "sib" role; its later
-			 * explicit register(...,"data") must upgrade it so the
-			 * members inventory reports the true role. */
 			strscpy(f->role, role, sizeof(f->role));
 			if (f->bridge != bridge) {
 				pci_dev_put(f->bridge);
@@ -225,11 +166,6 @@ static void mango_dev_func_add_locked(struct mango_dev *hw, const char *bdf,
 	mango_dev_set_present(hw, f, true);
 }
 
-/* The PCIe hw owning secondary bus @domain:@bus, or NULL. Caller holds the lock.
- * A physical unit owns whole buses, so a (domain,bus) maps to at most one hw.
- * bus 0 is not a unit slot (a bridgeless/root-complex/passthrough function
- * computes bus 0) -- never claim an owner for it, or unrelated funcs get
- * absorbed. */
 static struct mango_dev *mango_dev_bus_owner_locked(u16 domain, u8 bus)
 {
 	struct mango_dev *hw;
@@ -247,18 +183,6 @@ static struct mango_dev *mango_dev_bus_owner_locked(u16 domain, u8 bus)
 	return NULL;
 }
 
-/**
- * mango_dev_find_slot() - the PCIe unit that owns secondary bus @domain:@bus.
- * @domain: PCI domain.
- * @bus: the bus the reporting function sits on.
- *
- * For callers outside the presence layer (the health reporters, and through
- * them mango_core). A unit is retained until module unload. The returned
- * pointer therefore stays valid for as long as mango-mgmt is loaded -- and
- * mango_core, the only reporter, cannot outlive it.
- *
- * Return: the unit, or NULL when the bus belongs to no registered unit.
- */
 struct mango_dev *mango_dev_find_slot(u16 domain, u8 bus)
 {
 	struct mango_dev *hw;
@@ -269,11 +193,6 @@ struct mango_dev *mango_dev_find_slot(u16 domain, u8 bus)
 	return hw;
 }
 
-/* ---- sysfs: hw device ---------------------------------------------------
- * show() reads immutable-at-create fields locklessly; the members view takes
- * the lock to walk funcs. Destroy paths drop the lock before device_unregister
- * so an in-flight show never deadlocks against it.
- */
 static ssize_t hw_id_show(struct device *dev, struct device_attribute *a,
 			  char *buf)
 {
@@ -283,12 +202,6 @@ static ssize_t hw_id_show(struct device *dev, struct device_attribute *a,
 }
 static DEVICE_ATTR_RO(hw_id);
 
-/*
- * Presence only, which is all a single word can carry honestly. A unit can be
- * fully enumerated and still be latched dead, and this attribute reads ok for
- * both. The unit verdict and the inputs behind it live on the fatal reporter's
- * devlink diagnose instead.
- */
 static ssize_t state_show(struct device *dev, struct device_attribute *a,
 			  char *buf)
 {
@@ -317,8 +230,6 @@ static ssize_t members_show(struct device *dev, struct device_attribute *a,
 		const char *state =
 			READ_ONCE(f->present) ? "present" : "absent";
 
-		/* MMIO members have no bridge/secondary bus; keep the view honest
-		 * rather than printing placeholder PCIe fields. */
 		if (hw->xport == MANGO_DEV_XPORT_MMIO)
 			len += sysfs_emit_at(buf, len, "%-5s %s %s\n", f->role,
 					     f->id, state);
@@ -335,69 +246,165 @@ static ssize_t members_show(struct device *dev, struct device_attribute *a,
 }
 static DEVICE_ATTR_RO(members);
 
-/* Reset a unit's bus directly by asserting its bridge's Secondary Bus
- * Reset. Used by the "remove" leaf mode, which has already detached the
- * leaves (or they fell off in a fabric death), so there is no live bound
- * driver to coordinate with. No guard: the operator asked to remove. */
-static int mango_dev_bus_reset(struct pci_dev *bridge)
-{
-	int ret;
+struct mango_dev_anchor_reset {
+	bool touched;
+	bool asserted;
+	bool fenced;
+	bool release_err;
+	bool link_was_up;
+	bool sbr_written;
+	bool ld_written;
+	bool ld_held;
+	u16 ctrl;
+};
 
-	if (!bridge->subordinate)
-		return -ENODEV;
-	pci_lock_rescan_remove();
-	ret = pci_bridge_secondary_bus_reset(bridge);
-	pci_unlock_rescan_remove();
-	if (ret)
-		pci_warn(bridge, "mango_dev: bus %02x reset failed (%d)\n",
-			 bridge->subordinate->number, ret);
-	return ret;
+static bool mango_dev_cfg_read(struct pci_dev *dev, int pos, u16 *val)
+{
+	return !pci_read_config_word(dev, pos, val) && *val != 0xffff;
 }
 
-/**
- * struct mango_dev_port_quirk - how to reset a card behind one kind of port
- * @name: printed when the quirk applies.
- * @link_disable_ms: hold Link Disable this long, set before the SBR is
- *                   released. It also turns off the link-down SBR re-assert
- *                   and drops non-mango functions before each rescan.
- */
+static bool mango_dev_lnk_read(struct pci_dev *bridge, int pos, u16 *val)
+{
+	return !pcie_capability_read_word(bridge, pos, val) && *val != 0xffff;
+}
+
+static bool mango_dev_link_reported_up(struct pci_dev *bridge)
+{
+	u32 cap;
+	u16 sta;
+
+	if (pcie_capability_read_dword(bridge, PCI_EXP_LNKCAP, &cap) ||
+	    cap == ~0U || !(cap & PCI_EXP_LNKCAP_DLLLARC))
+		return false;
+	return mango_dev_lnk_read(bridge, PCI_EXP_LNKSTA, &sta) &&
+	       (sta & PCI_EXP_LNKSTA_DLLLA);
+}
+
+static void mango_dev_note_link_down(struct pci_dev *bridge,
+				     struct mango_dev_anchor_reset *r)
+{
+	u16 sta;
+
+	if (r->fenced || !r->asserted || !r->link_was_up)
+		return;
+	if (mango_dev_lnk_read(bridge, PCI_EXP_LNKSTA, &sta) &&
+	    !(sta & PCI_EXP_LNKSTA_DLLLA))
+		r->fenced = true;
+}
+
+static void mango_dev_sbr_set(struct pci_dev *bridge,
+			      struct mango_dev_anchor_reset *r)
+{
+	u16 now;
+
+	if (!mango_dev_cfg_read(bridge, PCI_BRIDGE_CONTROL, &r->ctrl)) {
+		pci_warn(
+			bridge,
+			"mango_dev: bus %02x not reset: Bridge Control could not be read\n",
+			bridge->subordinate->number);
+		return;
+	}
+	r->touched = true;
+	r->sbr_written = true;
+	if (pci_write_config_word(bridge, PCI_BRIDGE_CONTROL,
+				  r->ctrl | PCI_BRIDGE_CTL_BUS_RESET)) {
+		pci_warn(
+			bridge,
+			"mango_dev: bus %02x reset not confirmed: Secondary Bus Reset write failed\n",
+			bridge->subordinate->number);
+		return;
+	}
+	if (mango_dev_cfg_read(bridge, PCI_BRIDGE_CONTROL, &now) &&
+	    (now & PCI_BRIDGE_CTL_BUS_RESET))
+		r->asserted = true;
+	else
+		pci_warn(
+			bridge,
+			"mango_dev: bus %02x reset not confirmed: Secondary Bus Reset did not read back set\n",
+			bridge->subordinate->number);
+}
+
+static void mango_dev_sbr_clear(struct pci_dev *bridge,
+				struct mango_dev_anchor_reset *r)
+{
+	u16 now;
+
+	if (!r->sbr_written)
+		return;
+	if (!pci_write_config_word(bridge, PCI_BRIDGE_CONTROL,
+				   r->ctrl & ~PCI_BRIDGE_CTL_BUS_RESET) &&
+	    mango_dev_cfg_read(bridge, PCI_BRIDGE_CONTROL, &now) &&
+	    !(now & PCI_BRIDGE_CTL_BUS_RESET))
+		return;
+	r->release_err = true;
+	pci_warn(bridge,
+		 "mango_dev: bus %02x: Secondary Bus Reset not seen released\n",
+		 bridge->subordinate->number);
+}
+
+static void mango_dev_bus_reset(struct pci_dev **bridges, int nb,
+				struct mango_dev_anchor_reset *res)
+{
+	unsigned long t0, deadline;
+	bool pending;
+	int i;
+
+	for (i = 0; i < nb; i++)
+		if (bridges[i]->subordinate)
+			res[i].link_was_up =
+				mango_dev_link_reported_up(bridges[i]);
+	for (i = 0; i < nb; i++)
+		if (bridges[i]->subordinate)
+			mango_dev_sbr_set(bridges[i], &res[i]);
+	for (i = 0; i < nb && !res[i].touched; i++)
+		;
+	if (i == nb)
+		return;
+
+	msleep(2);
+	t0 = jiffies;
+	deadline = t0 + msecs_to_jiffies(MANGO_DEV_SBR_LINK_DOWN_MS);
+	for (;;) {
+		pending = false;
+		for (i = 0; i < nb; i++) {
+			if (!res[i].asserted || !res[i].link_was_up ||
+			    res[i].fenced)
+				continue;
+			mango_dev_note_link_down(bridges[i], &res[i]);
+			if (res[i].fenced)
+				pci_dbg(bridges[i],
+					"mango_dev: link down %ums after the bus reset hold\n",
+					jiffies_to_msecs(jiffies - t0));
+			else
+				pending = true;
+		}
+		if (!pending || time_after(jiffies, deadline))
+			break;
+		usleep_range(1000, 2000);
+	}
+
+	for (i = 0; i < nb; i++)
+		if (bridges[i]->subordinate)
+			mango_dev_sbr_clear(bridges[i], &res[i]);
+}
+
 struct mango_dev_port_quirk {
 	const char *name;
 	unsigned int link_disable_ms;
 };
 
-/*
- * The card warm-resets itself as soon as the link retrains after a hot reset,
- * so the link drops twice. A Broadcom synthetic-mode virtual port answers the
- * second drop by binding a placeholder endpoint (1000:02b2) for good. Link
- * Disable set before the SBR is released and held 2 s re-binds the card; a
- * shorter hold, or Link Disable set after the SBR, leaves the placeholder.
- */
 static const struct mango_dev_port_quirk mango_dev_brcm_vport = {
 	.name = "Broadcom virtual port",
 	.link_disable_ms = 2000,
 };
 
-/*
- * Anchor ports that need more than a plain SBR, matched on downstream ports
- * only. Root ports and unlisted switches keep the plain SBR.
- */
 static const struct pci_device_id mango_dev_port_quirks[] = {
-	/* PEX88000/PEX89000 synthetic mode, any device ID ("Virtual ... Port") */
 	{ PCI_DEVICE_SUB(PCI_VENDOR_ID_LSI_LOGIC, PCI_ANY_ID,
 			 PCI_VENDOR_ID_LSI_LOGIC, 0x100b),
 	  .driver_data = (kernel_ulong_t)&mango_dev_brcm_vport },
 	{}
 };
 
-/**
- * mango_dev_unit_quirk() - the reset quirk shared by every anchor of a unit
- * @bridges: the unit's anchor bridges.
- * @nb: number of @bridges.
- *
- * Return: the quirk when every anchor is a downstream port matching the same
- * mango_dev_port_quirks entry, NULL otherwise (plain SBR).
- */
 static const struct mango_dev_port_quirk *
 mango_dev_unit_quirk(struct pci_dev **bridges, int nb)
 {
@@ -416,61 +423,89 @@ mango_dev_unit_quirk(struct pci_dev **bridges, int nb)
 	return q;
 }
 
-/**
- * mango_dev_held_link_reset() - SBR plus a held Link Disable on every anchor
- * @bridges: the unit's anchor bridges.
- * @nb: number of @bridges.
- * @q: the unit's quirk, with a non-zero @q->link_disable_ms.
- *
- * Every anchor goes together because a bifurcated card reboots as one unit.
- *
- * Return: 0 on success, -ENODEV when a bridge has no subordinate bus.
- */
-static int mango_dev_held_link_reset(struct pci_dev **bridges, int nb,
-				     const struct mango_dev_port_quirk *q)
+static int mango_dev_link_disable(struct pci_dev *bridge, bool set)
 {
-	u16 ctrl;
+	unsigned long flags;
+	int ret = -ENODATA;
+	u16 lnkctl;
+
+	mango_compat_pcie_cap_lock(bridge, flags);
+	if (mango_dev_lnk_read(bridge, PCI_EXP_LNKCTL, &lnkctl)) {
+		lnkctl = set ? lnkctl | PCI_EXP_LNKCTL_LD
+			     : lnkctl & ~PCI_EXP_LNKCTL_LD;
+		ret = pcie_capability_write_word(bridge, PCI_EXP_LNKCTL, lnkctl)
+			      ? -EIO
+			      : 0;
+	}
+	mango_compat_pcie_cap_unlock(bridge, flags);
+	return ret;
+}
+
+static void mango_dev_held_link_reset(struct pci_dev **bridges, int nb,
+				      const struct mango_dev_port_quirk *q,
+				      struct mango_dev_anchor_reset *res)
+{
+	u16 lnkctl;
+	int ret;
 	int i;
 
 	for (i = 0; i < nb; i++)
-		if (!bridges[i]->subordinate)
-			return -ENODEV;
-
-	pci_lock_rescan_remove();
-	for (i = 0; i < nb; i++) {
-		pci_read_config_word(bridges[i], PCI_BRIDGE_CONTROL, &ctrl);
-		pci_write_config_word(bridges[i], PCI_BRIDGE_CONTROL,
-				      ctrl | PCI_BRIDGE_CTL_BUS_RESET);
-	}
+		if (bridges[i]->subordinate)
+			res[i].link_was_up =
+				mango_dev_link_reported_up(bridges[i]);
+	for (i = 0; i < nb; i++)
+		if (bridges[i]->subordinate)
+			mango_dev_sbr_set(bridges[i], &res[i]);
 	msleep(2);
 	for (i = 0; i < nb; i++)
-		pcie_capability_set_word(bridges[i], PCI_EXP_LNKCTL,
-					 PCI_EXP_LNKCTL_LD);
+		mango_dev_note_link_down(bridges[i], &res[i]);
 	for (i = 0; i < nb; i++) {
-		pci_read_config_word(bridges[i], PCI_BRIDGE_CONTROL, &ctrl);
-		pci_write_config_word(bridges[i], PCI_BRIDGE_CONTROL,
-				      ctrl & ~PCI_BRIDGE_CTL_BUS_RESET);
+		if (!bridges[i]->subordinate)
+			continue;
+		ret = mango_dev_link_disable(bridges[i], true);
+		if (ret == -ENODATA) {
+			pci_warn(
+				bridges[i],
+				"mango_dev: Link Disable not set: Link Control could not be read\n");
+			continue;
+		}
+		res[i].touched = true;
+		res[i].ld_written = true;
+		if (mango_dev_lnk_read(bridges[i], PCI_EXP_LNKCTL, &lnkctl) &&
+		    (lnkctl & PCI_EXP_LNKCTL_LD))
+			res[i].ld_held = true;
+		else
+			pci_warn(bridges[i],
+				 "mango_dev: Link Disable not seen set\n");
 	}
-	pci_unlock_rescan_remove();
+	for (i = 0; i < nb; i++)
+		mango_dev_sbr_clear(bridges[i], &res[i]);
 
 	msleep(q->link_disable_ms);
 	for (i = 0; i < nb; i++)
-		pcie_capability_clear_word(bridges[i], PCI_EXP_LNKCTL,
-					   PCI_EXP_LNKCTL_LD);
-	pci_info(bridges[0],
-		 "mango_dev: %s, bus reset with %ums link disable\n", q->name,
-		 q->link_disable_ms);
-	return 0;
+		if (res[i].ld_held)
+			mango_dev_note_link_down(bridges[i], &res[i]);
+	for (i = 0; i < nb; i++) {
+		if (!bridges[i]->subordinate)
+			continue;
+		if (!res[i].ld_written)
+			continue;
+		if (!mango_dev_link_disable(bridges[i], false) &&
+		    mango_dev_lnk_read(bridges[i], PCI_EXP_LNKCTL, &lnkctl) &&
+		    !(lnkctl & PCI_EXP_LNKCTL_LD))
+			continue;
+		res[i].release_err = true;
+		pci_warn(bridges[i],
+			 "mango_dev: Link Disable not seen released\n");
+	}
+	for (i = 0; i < nb && !res[i].asserted; i++)
+		;
+	if (i < nb)
+		pci_info(bridges[0],
+			 "mango_dev: %s, bus reset with %ums link disable\n",
+			 q->name, q->link_disable_ms);
 }
 
-/**
- * mango_dev_drop_foreign() - remove non-mango functions behind @bridge
- * @bridge: an anchor bridge with a port quirk.
- *
- * A rescan that catches the switch's placeholder endpoint enumerates it at the
- * member's BDF, and later rescans then skip that BDF. Caller holds
- * pci_lock_rescan_remove().
- */
 static void mango_dev_drop_foreign(struct pci_dev *bridge)
 {
 	struct pci_dev *child, *tmp;
@@ -502,18 +537,23 @@ static void mango_dev_wait_link(struct pci_dev *bridge)
 		MANGO_DEV_LINK_WAIT_TRIES * MANGO_DEV_LINK_WAIT_MS);
 }
 
-/**
- * mango_dev_all_present() - is every member function of @hw back on the bus?
- * @hw: the hardware unit.
- *
- * The re-enumeration verdict. The bus notifier marks each function present as
- * it re-appears, which covers the siblings (mgmt, smi) that have no driver of
- * their own to register. "The secondary bus is not empty" is a different, much
- * weaker question. One function of four is enough to answer that one yes while
- * the aux devices never rebind.
- *
- * Return: true when no member is absent.
- */
+static void mango_dev_evict(struct mango_dev *hw,
+			    char bdfs[][MANGO_DEV_BDF_LEN], int nf)
+{
+	int i;
+
+	for (i = 0; i < nf; i++) {
+		struct pci_dev *pdev = mango_dev_bdf_to_pdev(bdfs[i]);
+
+		if (!pdev)
+			continue;
+		if (pdev->vendor == MANGO_DEV_VENDOR_ID)
+			pci_stop_and_remove_bus_device(pdev);
+		pci_dev_put(pdev);
+	}
+	mango_dev_fault_evicted(hw);
+}
+
 static bool mango_dev_all_present(struct mango_dev *hw)
 {
 	struct mango_dev_func *f;
@@ -526,143 +566,345 @@ static bool mango_dev_all_present(struct mango_dev *hw)
 	return all;
 }
 
-/* leaf=remove: evict every present member, then reset each anchor bus, then --
- * if @rescan -- re-enumerate. One operation covering golden reflash, fabric-death
- * recovery, and the traditional uncooperative reset: "remove" is a no-op when the
- * leaves are already gone (fabric death) and an eviction when they are present.
- * (remove, rescan)  = re-enumerate the unit.
- * (remove, norescan) = detach + bus-reset, leave the slot ready (pre-reflash). */
+static bool mango_dev_bar_cleared(struct pci_dev *pdev)
+{
+	int i;
+
+	for (i = 0; i < PCI_ROM_RESOURCE; i++) {
+		struct resource *r = &pdev->resource[i];
+		pci_bus_addr_t addr = pci_bus_address(pdev, i);
+		u32 lo = 0, hi = 0;
+
+		if (!(r->flags & IORESOURCE_MEM) ||
+		    (r->flags & IORESOURCE_UNSET) || !resource_size(r))
+			continue;
+		pci_read_config_dword(pdev, PCI_BASE_ADDRESS_0 + 4 * i, &lo);
+		if (lo == ~0U)
+			return true;
+		if (r->flags & IORESOURCE_MEM_64)
+			pci_read_config_dword(
+				pdev, PCI_BASE_ADDRESS_0 + 4 * i + 4, &hi);
+		return (lo & PCI_BASE_ADDRESS_MEM_MASK) !=
+			       lower_32_bits(addr) ||
+		       hi != upper_32_bits(addr);
+	}
+	return false;
+}
+
+static bool mango_dev_owned_elsewhere_locked(const struct mango_dev *hw,
+					     const char *bdf)
+{
+	struct mango_dev *o;
+	struct mango_dev_func *f;
+
+	list_for_each_entry (o, &mango_dev_list, node) {
+		if (o == hw)
+			continue;
+		list_for_each_entry (f, &o->funcs, node)
+			if (!strcmp(f->id, bdf))
+				return true;
+	}
+	return false;
+}
+
+static void mango_dev_add_bdf(char bdfs[][MANGO_DEV_BDF_LEN], int *nf,
+			      const char *id)
+{
+	int i;
+
+	for (i = 0; i < *nf; i++)
+		if (!strcmp(bdfs[i], id))
+			return;
+	if (*nf < MANGO_DEV_MAX_FUNCS)
+		strscpy(bdfs[(*nf)++], id, MANGO_DEV_BDF_LEN);
+}
+
+static void mango_dev_add_members(struct mango_dev *hw,
+				  char bdfs[][MANGO_DEV_BDF_LEN], int *nf)
+{
+	struct mango_dev_func *f;
+
+	mutex_lock(&mango_dev_lock);
+	list_for_each_entry (f, &hw->funcs, node)
+		mango_dev_add_bdf(bdfs, nf, f->id);
+	mutex_unlock(&mango_dev_lock);
+}
+
+static bool mango_dev_bdfs_on_bus(char bdfs[][MANGO_DEV_BDF_LEN], int n)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		struct pci_dev *pdev = mango_dev_bdf_to_pdev(bdfs[i]);
+		bool ours = pdev && pdev->vendor == MANGO_DEV_VENDOR_ID;
+
+		pci_dev_put(pdev);
+		if (!ours)
+			return false;
+	}
+	return true;
+}
+
+static bool mango_dev_unbound_or_ours(struct pci_dev *pdev)
+{
+	static const char *const names[] = { "mango_core", MANGO_MGMT_NAME,
+					     SMI_NAME };
+	struct device_driver *drv;
+	bool ours = false;
+	int i;
+
+	if (!device_trylock(&pdev->dev))
+		return false;
+	drv = pdev->dev.driver;
+	for (i = 0; drv && i < ARRAY_SIZE(names); i++)
+		ours |= !strcmp(drv->name, names[i]);
+	device_unlock(&pdev->dev);
+	return !drv || ours;
+}
+
+static int mango_dev_sweep_stale(struct mango_dev *hw, bool rescan,
+				 char bdfs[][MANGO_DEV_BDF_LEN], int *nf,
+				 struct pci_dev **extra)
+{
+	struct pci_dev *stale[MANGO_DEV_MAX_FUNCS], *pdev = NULL;
+	char bdf[MANGO_DEV_BDF_LEN];
+	int ns = 0, nx = 0, i, j;
+
+	while ((pdev = pci_get_device(MANGO_DEV_VENDOR_ID, PCI_ANY_ID, pdev))) {
+		bool foreign, cleared;
+
+		if (pdev->is_virtfn || pci_domain_nr(pdev->bus) != hw->domain ||
+		    pm_runtime_suspended(&pdev->dev) ||
+		    ns == MANGO_DEV_MAX_FUNCS)
+			continue;
+		mango_dev_fmt_bdf(pdev, bdf, sizeof(bdf));
+		mutex_lock(&mango_dev_lock);
+		foreign = mango_dev_owned_elsewhere_locked(hw, bdf);
+		mutex_unlock(&mango_dev_lock);
+		if (foreign || !mango_dev_unbound_or_ours(pdev) ||
+		    !pci_cfg_access_trylock(pdev))
+			continue;
+		cleared = mango_dev_bar_cleared(pdev);
+		pci_cfg_access_unlock(pdev);
+		if (cleared)
+			stale[ns++] = pci_dev_get(pdev);
+	}
+
+	for (i = 0; i < ns; i++) {
+		struct pci_dev *bridge = pci_upstream_bridge(stale[i]);
+		const char *how;
+		bool tracked;
+
+		for (j = 0; bridge && j < nx; j++)
+			if (extra[j] == bridge)
+				break;
+		if (bridge && j == nx && nx < MANGO_DEV_MAX_BRIDGES)
+			extra[nx++] = pci_dev_get(bridge);
+		tracked = bridge && j < nx;
+		how = !tracked ? "the reset does not rescan it, rescan"
+		      : rescan ? "the reset rescans"
+			       : "rescan";
+		pci_warn(
+			stale[i],
+			"mango_dev: not in the unit reset's roster but its BARs were cleared, removing; %s %s\n",
+			how, bridge ? pci_name(bridge) : "the PCI bus");
+		mango_dev_fmt_bdf(stale[i], bdf, sizeof(bdf));
+		if (tracked)
+			mango_dev_add_bdf(bdfs, nf, bdf);
+		pci_stop_and_remove_bus_device(stale[i]);
+		pci_dev_put(stale[i]);
+	}
+	return nx;
+}
+
 int mango_dev_reset_remove(struct mango_dev *hw, bool rescan)
 {
 	struct pci_dev *bridges[MANGO_DEV_MAX_BRIDGES];
+	struct pci_dev *extra[MANGO_DEV_MAX_BRIDGES];
 	char bdfs[MANGO_DEV_MAX_FUNCS][MANGO_DEV_BDF_LEN];
 	struct mango_dev_func *f;
 	unsigned long t0 = jiffies;
-	int nb = 0, nf = 0, i, t, ret = -ENODEV;
+	struct mango_dev_anchor_reset res[MANGO_DEV_MAX_BRIDGES] = {};
+	int nb = 0, nf = 0, nf0 = 0, nsw = 0, nx = 0, i, t, ret;
 	int reassert[MANGO_DEV_MAX_BRIDGES] = { 0 };
 	const struct mango_dev_port_quirk *quirk;
-	bool asserted = false;
+	const struct mango_dev_reset_ops *ops;
+	bool touched = false, asserted = false, eligible = false;
+	bool unconfirmed = false, release_failed = false;
+	bool reclaim, hot = false, cancelled = false, timedout = false;
+	u64 park_seq_limit = 0;
+	int srcu_idx, pass;
 
-	/* Snapshot present members' bdfs + the unique anchor bridges (hold refs;
-	 * they outlive the leaves). Drop the lock before removal, since a leaf's
-	 * .remove re-enters mango_dev (unregister). */
 	mutex_lock(&mango_dev_lock);
-	list_for_each_entry (f, &hw->funcs, node) {
-		if (f->bridge) {
-			for (i = 0; i < nb; i++)
-				if (bridges[i] == f->bridge)
-					break;
-			if (i == nb && nb < MANGO_DEV_MAX_BRIDGES)
-				bridges[nb++] = pci_dev_get(f->bridge);
+	for (pass = 0; pass < 2; pass++) {
+		list_for_each_entry (f, &hw->funcs, node) {
+			const bool data = !strcmp(f->role, "data");
+
+			if ((pass == 0) != data)
+				continue;
+			if (f->bridge) {
+				for (i = 0; i < nb; i++)
+					if (bridges[i] == f->bridge)
+						break;
+				if (i == nb && nb < MANGO_DEV_MAX_BRIDGES)
+					bridges[nb++] = pci_dev_get(f->bridge);
+			}
+			if (nf < MANGO_DEV_MAX_FUNCS)
+				strscpy(bdfs[nf++], f->id, MANGO_DEV_BDF_LEN);
 		}
-		if (READ_ONCE(f->present) && nf < MANGO_DEV_MAX_FUNCS)
-			strscpy(bdfs[nf++], f->id, MANGO_DEV_BDF_LEN);
 	}
 	mutex_unlock(&mango_dev_lock);
 
-	/* Precondition: without an anchor bridge there is nothing to bus-reset,
-	 * and evicting the leaves first would strand them detached (a norescan
-	 * caller cannot bring them back). Bail before touching any binding. */
 	if (!nb)
 		return -ENODEV;
 
-	/* Evict the present leaves (their .remove marks the member absent; the
-	 * bridge ref we hold keeps the anchor alive). No-op if already gone. */
-	for (i = 0; i < nf; i++) {
-		struct pci_dev *pdev = mango_dev_bdf_to_pdev(bdfs[i]);
+	pci_lock_rescan_remove();
+	mango_dev_evict(hw, bdfs, nf);
 
-		if (!pdev)
-			continue;
-		pci_stop_and_remove_bus_device_locked(pdev);
-		pci_dev_put(pdev);
-	}
+	srcu_idx = srcu_read_lock(&mango_dev_ops_srcu);
+	ops = READ_ONCE(mango_dev_reset_ops);
+	reclaim = ops && ops->park_seq_now && ops->reclaim_fenced;
+	if (reclaim)
+		park_seq_limit = ops->park_seq_now();
 
-	/* Reset every anchor bus back-to-back: a bifurcated unit is one physical
-	 * unit, so resetting its links seconds apart would re-reset it mid-recovery. */
 	quirk = mango_dev_unit_quirk(bridges, nb);
 	if (quirk)
-		asserted = !mango_dev_held_link_reset(bridges, nb, quirk);
+		mango_dev_held_link_reset(bridges, nb, quirk, res);
 	else
-		for (i = 0; i < nb; i++)
-			if (!mango_dev_bus_reset(bridges[i]))
-				asserted = true;
-	if (asserted)
-		ret = 0;
-
-	/* The bus reset fenced DMA: reclaim any F_DMA buffers quarantined on these
-	 * slots. The eviction above freed their owning core, so the by-core release
-	 * can no longer match -- reclaim by slot via the delegate (under SRCU, so a
-	 * concurrent rmmod mango_core cannot free the op mid-call). */
-	if (asserted) {
-		const struct mango_dev_reset_ops *ops;
-		int idx = srcu_read_lock(&mango_dev_ops_srcu);
-
-		ops = READ_ONCE(mango_dev_reset_ops);
-		if (ops && ops->reclaim_fenced)
-			for (i = 0; i < nb; i++)
-				if (bridges[i]->subordinate)
-					ops->reclaim_fenced(
-						pci_domain_nr(bridges[i]->bus),
-						bridges[i]->subordinate->number);
-		srcu_read_unlock(&mango_dev_ops_srcu, idx);
+		mango_dev_bus_reset(bridges, nb, res);
+	for (i = 0; i < nb; i++) {
+		if (!bridges[i]->subordinate) {
+			pci_warn(bridges[i],
+				 "mango_dev: no secondary bus, not reset\n");
+			continue;
+		}
+		eligible = true;
+		touched |= res[i].touched;
+		asserted |= res[i].asserted;
+		unconfirmed |= !res[i].asserted;
+		release_failed |= res[i].release_err;
 	}
 
-	if (asserted && rescan) {
-		pci_lock_rescan_remove();
+	for (i = 0; i < nb; i++) {
+		if (!res[i].asserted)
+			continue;
+		if (res[i].fenced) {
+			if (reclaim)
+				ops->reclaim_fenced(
+					pci_domain_nr(bridges[i]->bus),
+					bridges[i]->subordinate->number,
+					park_seq_limit);
+		} else if (res[i].link_was_up) {
+			pci_warn(
+				bridges[i],
+				"mango_dev: bus %02x reset asserted but link down not confirmed; quarantined DMA buffers kept\n",
+				bridges[i]->subordinate->number);
+		} else {
+			pci_info(
+				bridges[i],
+				"mango_dev: bus %02x link not reported up before the reset; quarantined DMA buffers kept\n",
+				bridges[i]->subordinate->number);
+		}
+	}
+	srcu_read_unlock(&mango_dev_ops_srcu, srcu_idx);
+
+	if (rescan && !asserted && eligible)
+		dev_warn(
+			hw->dev,
+			"reset(remove,rescan): rescan skipped because no bus reset was confirmed; members stay removed until a reset or a rescan of the anchor bridges\n");
+	rescan = rescan && asserted;
+
+	if (rescan && READ_ONCE(hw->thermal_state) != MANGO_DEV_THERMAL_NONE) {
+		dev_warn(
+			hw->dev,
+			"reset(remove,rescan): rescan skipped because an over-temperature removal was requested\n");
+		rescan = false;
+		cancelled = true;
+	}
+
+	if (touched) {
 		msleep(MANGO_DEV_RESET_READY_MS);
-		pci_unlock_rescan_remove();
+		nf0 = nf;
+		nx = mango_dev_sweep_stale(hw, rescan, bdfs, &nf, extra);
+		nsw = nf;
+	}
+	pci_unlock_rescan_remove();
+
+	if (rescan) {
 		for (t = 0; t < MANGO_DEV_RECOVER_TRIES; t++) {
 			if (t)
 				msleep(MANGO_DEV_RECOVER_POLL_MS);
+			if (READ_ONCE(hw->thermal_state) !=
+			    MANGO_DEV_THERMAL_NONE) {
+				hot = true;
+				break;
+			}
 
 			if (!quirk && t && t % MANGO_DEV_REASSERT_EVERY == 0)
 				for (i = 0; i < nb; i++) {
+					struct mango_dev_anchor_reset rr = {};
 					u16 ls = 0;
 
 					if (reassert[i] >=
 					    MANGO_DEV_REASSERT_MAX)
 						continue;
+					pci_lock_rescan_remove();
 					pcie_capability_read_word(
 						bridges[i], PCI_EXP_LNKSTA,
 						&ls);
-					if (ls & PCI_EXP_LNKSTA_DLLLA)
+					if (ls & PCI_EXP_LNKSTA_DLLLA) {
+						pci_unlock_rescan_remove();
 						continue;
+					}
 					reassert[i]++;
 					pci_warn(
 						bridges[i],
 						"mango_dev: link down, re-asserting bus reset (%d/%d)\n",
 						reassert[i],
 						MANGO_DEV_REASSERT_MAX);
-					if (!mango_dev_bus_reset(bridges[i]))
+					mango_dev_add_members(hw, bdfs, &nf);
+					mango_dev_evict(hw, bdfs, nf);
+					mango_dev_bus_reset(&bridges[i], 1,
+							    &rr);
+					pci_unlock_rescan_remove();
+					if (bridges[i]->subordinate &&
+					    (!rr.asserted || rr.release_err)) {
+						unconfirmed |= !rr.asserted;
+						release_failed |=
+							rr.release_err;
+						reassert[i] =
+							MANGO_DEV_REASSERT_MAX;
+					}
+					if (rr.touched)
 						mango_dev_wait_link(bridges[i]);
 				}
 
 			pci_lock_rescan_remove();
-			/* Rescan from the bridge's PARENT bus, as the sysfs bridge
-			 * .../rescan does. That re-evaluates the bridge's
-			 * secondary side and recurses behind it. Rescanning the
-			 * emptied subordinate bus alone does NOT re-enumerate a
-			 * post-reset endpoint. */
 			for (i = 0; i < nb; i++) {
 				if (quirk && bridges[i]->subordinate)
 					mango_dev_drop_foreign(bridges[i]);
 				if (bridges[i]->bus)
 					pci_rescan_bus(bridges[i]->bus);
 			}
+			for (i = 0; i < nx; i++)
+				if (extra[i]->bus)
+					pci_rescan_bus(extra[i]->bus);
 			pci_unlock_rescan_remove();
-			if (mango_dev_all_present(hw))
+			if (mango_dev_all_present(hw) &&
+			    mango_dev_bdfs_on_bus(bdfs + nf0, nf - nf0))
 				break;
 		}
-		ret = (t < MANGO_DEV_RECOVER_TRIES) ? 0 : -ETIMEDOUT;
-		/*
-		 * Elapsed, not the poll interval. pci_rescan_bus() re-probes
-		 * every driver behind the bridge before it returns. The first
-		 * poll therefore typically already carries the whole aux
-		 * bring-up -- an order of magnitude more than
-		 * MANGO_DEV_RECOVER_POLL_MS.
-		 */
-		if (ret) {
-			int absent = 0, total = 0;
+		if (hot)
+			cancelled = true;
+		else
+			timedout = t == MANGO_DEV_RECOVER_TRIES;
+		if (hot) {
+			dev_warn(
+				hw->dev,
+				"reset(remove,rescan): rescan stopped after %ums because an over-temperature removal was requested\n",
+				jiffies_to_msecs(jiffies - t0));
+		} else if (timedout) {
+			int absent = 0, total = 0, sw_absent = 0;
 
 			mutex_lock(&mango_dev_lock);
 			list_for_each_entry (f, &hw->funcs, node) {
@@ -676,10 +918,20 @@ int mango_dev_reset_remove(struct mango_dev *hw, bool rescan)
 					f->id, f->role);
 			}
 			mutex_unlock(&mango_dev_lock);
+			for (i = nf0; i < nsw; i++) {
+				if (mango_dev_bdfs_on_bus(&bdfs[i], 1))
+					continue;
+				sw_absent++;
+				dev_warn(
+					hw->dev,
+					"reset(remove,rescan): swept function %s did not come back\n",
+					bdfs[i]);
+			}
 			dev_warn(
 				hw->dev,
-				"reset(remove,rescan): timed out after %ums, %d of %d members absent\n",
-				jiffies_to_msecs(jiffies - t0), absent, total);
+				"reset(remove,rescan): timed out after %ums, %d of %d members and %d of %d swept functions absent\n",
+				jiffies_to_msecs(jiffies - t0), absent, total,
+				sw_absent, nsw - nf0);
 		} else {
 			dev_info(
 				hw->dev,
@@ -688,34 +940,44 @@ int mango_dev_reset_remove(struct mango_dev *hw, bool rescan)
 		}
 	}
 
+	if (eligible && unconfirmed)
+		dev_warn(
+			hw->dev,
+			"reset(remove): bus reset not confirmed on every anchor, so the card may not have been reset; DMA buffers quarantined on those slots stay held and the aux modules that own them cannot be unloaded. Write the reset attribute again or reboot\n");
+	if (eligible && release_failed)
+		dev_warn(
+			hw->dev,
+			"reset(remove): bus reset release not confirmed on every anchor, so a bus may still be held in reset. Write the reset attribute again or reboot\n");
+	if (!eligible)
+		ret = -ENODEV;
+	else if (unconfirmed || release_failed)
+		ret = -EIO;
+	else if (cancelled)
+		ret = -ECANCELED;
+	else if (timedout)
+		ret = -ETIMEDOUT;
+	else
+		ret = 0;
+
 	for (i = 0; i < nb; i++)
 		pci_dev_put(bridges[i]);
+	for (i = 0; i < nx; i++)
+		pci_dev_put(extra[i]);
 	return ret;
 }
 
-/* Reset action, two explicit knobs: "<leaf> <rescan>".
- *   leaf   = remove                 (the cooperative in-place leaf was reaped:
- *                                     the datapath engine cannot recover in
- *                                     place, so recovery is always re-enumeration)
- *   rescan = rescan | norescan       (re-enumerate after, or not)
- * "remove rescan"   re-enumerates the unit (the recovery path).
- * "remove norescan" detaches + bus-resets, leaving the slot ready (pre-reflash).
- * Explicit, not inferred from presence. A state-based branch would be a TOCTOU
- * race. A caller that read a now-stale state gets -errno and can retry.
- * A write is an operator action. It clears the autonomous-recovery budget
- * instead of consuming it -- this is also how a spent budget is un-latched. */
 static ssize_t reset_store(struct device *dev, struct device_attribute *a,
 			   const char *buf, size_t count)
 {
 	struct mango_dev *hw = dev_get_drvdata(dev);
 	char leaf[16], rescan[16];
-	bool do_rescan;
+	bool do_rescan, stopping;
 	int ret;
 
 	if (sscanf(buf, "%15s %15s", leaf, rescan) != 2)
 		return -EINVAL;
 	if (strcmp(leaf, "remove"))
-		return -EINVAL; /* cooperative in-place reset reaped: remove-mode only */
+		return -EINVAL;
 	if (!strcmp(rescan, "rescan"))
 		do_rescan = true;
 	else if (!strcmp(rescan, "norescan"))
@@ -723,16 +985,28 @@ static ssize_t reset_store(struct device *dev, struct device_attribute *a,
 	else
 		return -EINVAL;
 
-	/* Serialize resets on this node: two concurrent stores would evict /
-	 * SBR the same buses against each other. */
+	if (READ_ONCE(mango_dev_stopping))
+		goto refuse_unloading;
+
 	mutex_lock(&hw->reset_lock);
+	mutex_lock(&mango_dev_lock);
+	stopping = mango_dev_stopping;
+	mutex_unlock(&mango_dev_lock);
+	if (stopping) {
+		mutex_unlock(&hw->reset_lock);
+		goto refuse_unloading;
+	}
 	if (mango_dev_reset_claim(hw)) {
 		mutex_unlock(&hw->reset_lock);
-		dev_warn(hw->dev,
-			 "reset refused: a reset fence holds the unit\n");
+		dev_warn_ratelimited(
+			hw->dev,
+			"reset refused: a reset fence holds the unit\n");
 		return -EBUSY;
 	}
 	mango_dev_budget_clear(hw);
+	spin_lock(&hw->thermal_lock);
+	WRITE_ONCE(hw->thermal_state, MANGO_DEV_THERMAL_NONE);
+	spin_unlock(&hw->thermal_lock);
 	ret = mango_dev_reset_remove(hw, do_rescan);
 	mango_dev_reset_unclaim(hw);
 	mutex_lock(&mango_dev_lock);
@@ -740,16 +1014,97 @@ static ssize_t reset_store(struct device *dev, struct device_attribute *a,
 	mutex_unlock(&mango_dev_lock);
 	mutex_unlock(&hw->reset_lock);
 	return ret ? ret : count;
+
+refuse_unloading:
+	dev_warn_ratelimited(hw->dev,
+			     "reset refused: mango_mgmt is unloading\n");
+	return -ESHUTDOWN;
 }
 static DEVICE_ATTR_WO(reset);
 
-/**
- * mango_dev_reset_fence() - fence the unit under @dev against resets.
- * @dev: a member of the unit.
- *
- * Return: the fenced unit, NULL when @dev sits on no registered unit, or
- *         ERR_PTR(-EBUSY) while a reset runs.
- */
+static void mango_dev_thermal_work_fn(struct work_struct *w)
+{
+	struct mango_dev *hw = container_of(to_delayed_work(w),
+					    struct mango_dev, thermal_work);
+	char reason[MANGO_DEV_THERMAL_REASON_LEN];
+	char name[MANGO_DEV_BDF_LEN];
+	bool requested;
+	int ret;
+
+	mutex_lock(&hw->reset_lock);
+	spin_lock(&hw->thermal_lock);
+	requested = hw->thermal_state == MANGO_DEV_THERMAL_REQUESTED;
+	strscpy(reason, hw->thermal_reason, sizeof(reason));
+	spin_unlock(&hw->thermal_lock);
+	if (!requested) {
+		hw->thermal_deferred = false;
+		mutex_unlock(&hw->reset_lock);
+		return;
+	}
+	if (mango_dev_reset_claim(hw)) {
+		mutex_unlock(&hw->reset_lock);
+		if (!hw->thermal_deferred)
+			dev_warn(
+				hw->dev,
+				"a reset fence holds the unit -- over-temperature removal waits for it\n");
+		hw->thermal_deferred = true;
+		queue_delayed_work(
+			system_unbound_wq, &hw->thermal_work,
+			msecs_to_jiffies(MANGO_DEV_RECOVER_RETRY_MS));
+		return;
+	}
+	hw->thermal_deferred = false;
+	mango_dev_node_name(hw, name, sizeof(name));
+	dev_crit(
+		hw->dev,
+		"node %s: %s: removing every function of the card; PCI rescan required after the card cools down\n",
+		name, reason);
+	ret = mango_dev_reset_remove(hw, false);
+	spin_lock(&hw->thermal_lock);
+	WRITE_ONCE(hw->thermal_state, MANGO_DEV_THERMAL_REMOVED);
+	spin_unlock(&hw->thermal_lock);
+	mango_dev_fault_settle_evicted(hw);
+	if (ret)
+		dev_err(hw->dev,
+			"node %s: over-temperature removal failed (%d); the card may still be present -- remove it or write the unit's reset attribute\n",
+			name, ret);
+	mango_dev_reset_unclaim(hw);
+	mutex_lock(&mango_dev_lock);
+	mango_dev_health_sync(hw);
+	mutex_unlock(&mango_dev_lock);
+	mutex_unlock(&hw->reset_lock);
+}
+
+int mango_dev_request_thermal_remove(u16 domain, u8 bus, const char *reason)
+{
+	struct mango_dev *hw = mango_dev_find_slot(domain, bus);
+	bool requested, removed, first = false;
+
+	if (!hw)
+		return -ENODEV;
+
+	if (!reason)
+		reason = "over-temperature";
+	spin_lock(&hw->thermal_lock);
+	if (hw->thermal_state == MANGO_DEV_THERMAL_NONE) {
+		strscpy(hw->thermal_reason, reason, sizeof(hw->thermal_reason));
+		WRITE_ONCE(hw->thermal_state, MANGO_DEV_THERMAL_REQUESTED);
+		first = true;
+	}
+	requested = hw->thermal_state == MANGO_DEV_THERMAL_REQUESTED;
+	removed = hw->thermal_state == MANGO_DEV_THERMAL_REMOVED;
+	spin_unlock(&hw->thermal_lock);
+
+	if (first)
+		mango_dev_health_note(hw, reason, "thermal");
+	if (removed)
+		return -EALREADY;
+	if (requested)
+		queue_delayed_work(system_unbound_wq, &hw->thermal_work, 0);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mango_dev_request_thermal_remove);
+
 struct mango_dev *mango_dev_reset_fence(struct device *dev)
 {
 	struct pci_dev *pdev;
@@ -773,10 +1128,6 @@ struct mango_dev *mango_dev_reset_fence(struct device *dev)
 	return hw;
 }
 
-/**
- * mango_dev_reset_unfence() - drop a fence taken by mango_dev_reset_fence().
- * @hw: the fenced unit. NULL is accepted and ignored.
- */
 void mango_dev_reset_unfence(struct mango_dev *hw)
 {
 	if (!hw)
@@ -788,8 +1139,6 @@ void mango_dev_reset_unfence(struct mango_dev *hw)
 	mutex_unlock(&hw->fence_lock);
 }
 
-/* A reset fence holds @hw: one this host holds, or a member's card that
- * publishes Busy. Caller holds @fence_lock. */
 static bool mango_dev_reset_fenced(struct mango_dev *hw)
 {
 	char bdfs[MANGO_DEV_MAX_FUNCS][MANGO_DEV_BDF_LEN];
@@ -802,7 +1151,6 @@ static bool mango_dev_reset_fenced(struct mango_dev *hw)
 	if (!mango_dev_cards)
 		return false;
 
-	/* A card answers from its BAR, so ask outside mango_dev_lock. */
 	mutex_lock(&mango_dev_lock);
 	list_for_each_entry (f, &hw->funcs, node)
 		if (READ_ONCE(f->present) && nf < MANGO_DEV_MAX_FUNCS)
@@ -850,8 +1198,6 @@ static struct attribute *mango_dev_dev_attrs[] = {
 	NULL,
 };
 
-/* reset (SBR / pci_reset_bus, in any leaf mode) is a PCIe/host operation with no
- * meaning on an MMIO/SoC node -- hide it there. */
 static umode_t mango_dev_dev_attr_visible(struct kobject *kobj,
 					  struct attribute *a, int n)
 {
@@ -871,7 +1217,6 @@ static const struct attribute_group *mango_dev_dev_groups[] = {
 	NULL,
 };
 
-/* ---- sysfs: candidate device ------------------------------------------- */
 static ssize_t bdf_show(struct device *dev, struct device_attribute *a,
 			char *buf)
 {
@@ -897,7 +1242,6 @@ static ssize_t cand_state_show(struct device *dev, struct device_attribute *a,
 {
 	return sysfs_emit(buf, "candidate\n");
 }
-/* file named "state"; distinct symbol from the hw device's dev_attr_state. */
 static struct device_attribute dev_attr_cand_state =
 	__ATTR(state, 0444, cand_state_show, NULL);
 
@@ -909,7 +1253,6 @@ static struct attribute *mango_dev_cand_attrs[] = {
 };
 ATTRIBUTE_GROUPS(mango_dev_cand);
 
-/* ---- candidate lifecycle ------------------------------------------------ */
 static void mango_dev_cand_free(struct mango_dev_cand *c);
 
 static void __mango_dev_cand_add(struct pci_dev *pdev)
@@ -924,10 +1267,6 @@ static void __mango_dev_cand_add(struct pci_dev *pdev)
 
 	mango_dev_fmt_bdf(pdev, bdf, sizeof(bdf));
 
-	/* Fast path: already tracked, or absorbable as a sibling, without a new
-	 * candidate. An existing member re-appearing (e.g. after recover) flips
-	 * back to present; a bus already owned by an hw means this is a sibling
-	 * (mgmt/smi) -> absorb it as a member. */
 	mutex_lock(&mango_dev_lock);
 	if (mango_dev_func_mark_present_locked(bdf) ||
 	    mango_dev_cand_find_locked(bdf)) {
@@ -943,10 +1282,6 @@ static void __mango_dev_cand_add(struct pci_dev *pdev)
 	}
 	mutex_unlock(&mango_dev_lock);
 
-	/* Build + create the sysfs device BEFORE publishing to the list. While c
-	 * is off the list, the register()/absorb path cannot find or free it, so
-	 * the create -- which sleeps and must NOT run under mango_dev_lock, since
-	 * the hw-node show() handlers take that lock (ABBA) -- is race-safe. */
 	c = kzalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return;
@@ -963,14 +1298,11 @@ static void __mango_dev_cand_add(struct pci_dev *pdev)
 	if (IS_ERR(c->dev))
 		c->dev = NULL;
 
-	/* Publish -- re-checking, since a concurrent register() may have promoted
-	 * this bdf or taken its bus while the device was being created. */
 	mutex_lock(&mango_dev_lock);
 	if (mango_dev_func_mark_present_locked(bdf) ||
 	    mango_dev_cand_find_locked(bdf)) {
 		mutex_unlock(&mango_dev_lock);
-		mango_dev_cand_free(
-			c); /* lost the race -- drop the duplicate */
+		mango_dev_cand_free(c);
 		return;
 	}
 	owner = mango_dev_bus_owner_locked(domain, bus);
@@ -978,7 +1310,7 @@ static void __mango_dev_cand_add(struct pci_dev *pdev)
 		mango_dev_func_add_locked(owner, bdf, mango_dev_role(pdev),
 					  bridge, bus);
 		mutex_unlock(&mango_dev_lock);
-		mango_dev_cand_free(c); /* absorbed as a member instead */
+		mango_dev_cand_free(c);
 		return;
 	}
 	list_add_tail(&c->node, &mango_dev_cand_list);
@@ -992,7 +1324,6 @@ static void mango_dev_cand_add(struct pci_dev *pdev)
 	mutex_unlock(&mango_dev_discover_lock);
 }
 
-/* callers hold mango_dev_lock; unlinks and returns the candidate to destroy. */
 static struct mango_dev_cand *mango_dev_cand_unlink_locked(const char *bdf)
 {
 	struct mango_dev_cand *c = mango_dev_cand_find_locked(bdf);
@@ -1007,13 +1338,11 @@ static void mango_dev_cand_free(struct mango_dev_cand *c)
 	if (!c)
 		return;
 	if (c->dev)
-		device_unregister(c->dev); /* waits for in-flight show */
+		device_unregister(c->dev);
 	pci_dev_put(c->bridge);
 	kfree(c);
 }
 
-/* A tracked device @id left the tree: drop its candidate (if any) and mark any
- * member with that id absent (the hw is retained). Transport-agnostic. */
 static void mango_dev_cand_remove_id(const char *id)
 {
 	struct mango_dev_cand *c;
@@ -1022,8 +1351,6 @@ static void mango_dev_cand_remove_id(const char *id)
 
 	mutex_lock(&mango_dev_lock);
 	c = mango_dev_cand_unlink_locked(id);
-	/* Sibling members (mgmt/smi) have no driver to call unregister, so the
-	 * notifier is how we learn they left -> mark absent (hw is retained). */
 	list_for_each_entry (hw, &mango_dev_list, node)
 		list_for_each_entry (f, &hw->funcs, node)
 			if (!strcmp(f->id, id))
@@ -1040,7 +1367,6 @@ static void mango_dev_cand_remove(struct pci_dev *pdev)
 	mango_dev_cand_remove_id(bdf);
 }
 
-/* ---- member registration (called by mango_core) ------------------------ */
 int mango_dev_register(struct pci_dev *pdev, u32 hw_id, const char *role)
 {
 	struct mango_dev *hw, *new_hw = NULL;
@@ -1059,7 +1385,6 @@ int mango_dev_register(struct pci_dev *pdev, u32 hw_id, const char *role)
 	domain = pci_domain_nr(pdev->bus);
 	bus = bridge && bridge->subordinate ? bridge->subordinate->number : 0;
 
-	/* 0 hw_id (unresolved) => singleton keyed by this function's BDF. */
 	if (!hw_id)
 		hw_id = pci_dev_id(pdev) | 0x80000000u;
 
@@ -1079,18 +1404,22 @@ int mango_dev_register(struct pci_dev *pdev, u32 hw_id, const char *role)
 		new_hw->xport = MANGO_DEV_XPORT_PCI;
 		mutex_init(&new_hw->reset_lock);
 		mutex_init(&new_hw->fence_lock);
+		spin_lock_init(&new_hw->thermal_lock);
+		INIT_DELAYED_WORK(&new_hw->thermal_work,
+				  mango_dev_thermal_work_fn);
 		INIT_LIST_HEAD(&new_hw->funcs);
 		list_add_tail(&new_hw->node, &mango_dev_list);
 		hw = new_hw;
 		created = true;
 	}
 
-	/* Add (or refresh) this data PF as a member. */
+	spin_lock(&hw->thermal_lock);
+	if (hw->thermal_state == MANGO_DEV_THERMAL_REMOVED)
+		WRITE_ONCE(hw->thermal_state, MANGO_DEV_THERMAL_NONE);
+	spin_unlock(&hw->thermal_lock);
+
 	mango_dev_func_add_locked(hw, bdf, role ? role : "data", bridge, bus);
 
-	/* Absorb any candidate on this same-domain bus as a sibling member (mgmt/
-	 * smi -- they carry no HW_ID and can't register themselves). Unlink here;
-	 * free their candidate sysfs devices after the lock drops. */
 	list_for_each_entry_safe (c, tc, &mango_dev_cand_list, node) {
 		if (c->sec_bus != bus || c->domain != domain ||
 		    c->xport != MANGO_DEV_XPORT_PCI)
@@ -1111,15 +1440,13 @@ int mango_dev_register(struct pci_dev *pdev, u32 hw_id, const char *role)
 						    mango_dev_dev_groups, "%s",
 						    name);
 		if (IS_ERR(hw->dev)) {
-			/* The hw is tracked but has no sysfs control node: reset /
-			 * members are unreachable. Fail loudly rather than silently. */
 			pr_err("mango_dev: node %s: sysfs create failed (%ld); reset/members unavailable\n",
 			       name, PTR_ERR(hw->dev));
 			hw->dev = NULL;
 		}
 		mango_dev_health_create(hw);
 	}
-	mango_dev_cand_free(promoted); /* device_unregister outside the lock */
+	mango_dev_cand_free(promoted);
 	list_for_each_entry_safe (c, tc, &absorbed, node) {
 		list_del(&c->node);
 		mango_dev_cand_free(c);
@@ -1131,9 +1458,6 @@ int mango_dev_register(struct pci_dev *pdev, u32 hw_id, const char *role)
 }
 EXPORT_SYMBOL_GPL(mango_dev_register);
 
-/* ---- MMIO/platform members (platform-bus SoC) -------------------------- */
-
-/* True if @dev is a mango platform device (a "mangoboost,*" DT node). */
 static bool mango_dev_dev_is_mango_plt(struct device *dev)
 {
 	struct device_node *np = dev->of_node;
@@ -1150,8 +1474,6 @@ static bool mango_dev_dev_is_mango_plt(struct device *dev)
 	return false;
 }
 
-/* Derive a member role from a mango platform device's compatible suffix
- * ("mangoboost,net" -> "net"); "data" if it cannot be read. */
 static void mango_dev_mmio_role(struct device *dev, char *buf, size_t len)
 {
 	const char *compat, *suffix;
@@ -1189,9 +1511,7 @@ int mango_dev_register_mmio(struct device *dev, const char *role)
 	mutex_lock(&mango_dev_lock);
 	promoted = mango_dev_cand_unlink_locked(id);
 
-	/* All SoC MMIO mango devices share one hw (they are one unit). */
-	hw = mango_dev_find_locked(
-		0, MANGO_DEV_MMIO_HWID); /* MMIO: single soc hw, domain 0 */
+	hw = mango_dev_find_locked(0, MANGO_DEV_MMIO_HWID);
 	if (!hw) {
 		new_hw = kzalloc(sizeof(*new_hw), GFP_KERNEL);
 		if (!new_hw) {
@@ -1203,12 +1523,14 @@ int mango_dev_register_mmio(struct device *dev, const char *role)
 		new_hw->xport = MANGO_DEV_XPORT_MMIO;
 		mutex_init(&new_hw->reset_lock);
 		mutex_init(&new_hw->fence_lock);
+		spin_lock_init(&new_hw->thermal_lock);
+		INIT_DELAYED_WORK(&new_hw->thermal_work,
+				  mango_dev_thermal_work_fn);
 		INIT_LIST_HEAD(&new_hw->funcs);
 		list_add_tail(&new_hw->node, &mango_dev_list);
 		hw = new_hw;
 		created = true;
 	}
-	/* No bridge/secondary bus on MMIO; no bus-based sibling absorption. */
 	mango_dev_func_add_locked(hw, id, role, NULL, 0);
 	mutex_unlock(&mango_dev_lock);
 
@@ -1244,8 +1566,6 @@ void mango_dev_unregister_mmio(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(mango_dev_unregister_mmio);
 
-/* Track a mango platform device as an MMIO candidate (grouped into the soc hw
- * on registration). Simpler than the PCIe path: no bridge, no bus absorption. */
 static void __mango_dev_cand_add_mmio(struct device *dev)
 {
 	const char *id = dev_name(dev);
@@ -1259,8 +1579,6 @@ static void __mango_dev_cand_add_mmio(struct device *dev)
 	}
 	mutex_unlock(&mango_dev_lock);
 
-	/* Create before publishing (see mango_dev_cand_add): off-list, the create
-	 * cannot race register()'s free, and it must not run under the lock. */
 	c = kzalloc(sizeof(*c), GFP_KERNEL);
 	if (!c)
 		return;
@@ -1300,7 +1618,6 @@ void mango_dev_unregister(struct pci_dev *pdev)
 		return;
 	mango_dev_fmt_bdf(pdev, bdf, sizeof(bdf));
 
-	/* Mark absent; retain the hw + slot-anchor for recovery. */
 	mutex_lock(&mango_dev_lock);
 	list_for_each_entry (hw, &mango_dev_list, node)
 		list_for_each_entry (f, &hw->funcs, node)
@@ -1313,14 +1630,11 @@ EXPORT_SYMBOL_GPL(mango_dev_unregister);
 void mango_dev_set_reset_ops(const struct mango_dev_reset_ops *ops)
 {
 	WRITE_ONCE(mango_dev_reset_ops, ops);
-	/* On teardown (NULL), wait for in-flight reset dispatches to finish so
-	 * the caller (mango_core) can free the ops' text safely. */
 	if (!ops)
 		synchronize_srcu(&mango_dev_ops_srcu);
 }
 EXPORT_SYMBOL_GPL(mango_dev_set_reset_ops);
 
-/* ---- PCI bus notifier: candidate discovery ------------------------------ */
 static int mango_dev_pci_notify(struct notifier_block *nb, unsigned long action,
 				void *data)
 {
@@ -1332,10 +1646,6 @@ static int mango_dev_pci_notify(struct notifier_block *nb, unsigned long action,
 	pdev = to_pci_dev(dev);
 	if (pdev->vendor != MANGO_DEV_VENDOR_ID)
 		return NOTIFY_DONE;
-	/* VFs are not independent unit functions: they share the PF's bus and
-	 * are torn down with it, so tracking them as candidates/members would
-	 * wrongly claim a bus and pull SR-IOV children into the unit's bus reset.
-	 * The PF alone represents the hw for reset purposes. */
 	if (pdev->is_virtfn)
 		return NOTIFY_DONE;
 
@@ -1344,8 +1654,6 @@ static int mango_dev_pci_notify(struct notifier_block *nb, unsigned long action,
 		mango_dev_cand_add(pdev);
 		break;
 	case BUS_NOTIFY_DEL_DEVICE:
-		/* Members are retained (marked absent via unregister); only a
-		 * never-promoted candidate is dropped here. */
 		mango_dev_cand_remove(pdev);
 		break;
 	}
@@ -1356,7 +1664,6 @@ static struct notifier_block mango_dev_pci_nb = {
 	.notifier_call = mango_dev_pci_notify,
 };
 
-/* ---- platform bus notifier: MMIO candidate discovery (platform SoC) ---- */
 static int mango_dev_plt_notify(struct notifier_block *nb, unsigned long action,
 				void *data)
 {
@@ -1391,7 +1698,6 @@ static void mango_dev_seed(void)
 {
 	struct pci_dev *pdev = NULL;
 
-	/* Catch mango functions already present when we loaded -- both buses. */
 	while ((pdev = pci_get_device(MANGO_DEV_VENDOR_ID, PCI_ANY_ID, pdev)))
 		mango_dev_cand_add(pdev);
 	bus_for_each_dev(&platform_bus_type, NULL, NULL, mango_dev_seed_plt);
@@ -1429,6 +1735,25 @@ err_class:
 	return err;
 }
 
+void mango_dev_stop_works(void)
+{
+	struct mango_dev *hw;
+
+	mutex_lock(&mango_dev_lock);
+	WRITE_ONCE(mango_dev_stopping, true);
+	list_for_each_entry (hw, &mango_dev_list, node)
+		mango_dev_health_stop(hw);
+	list_for_each_entry (hw, &mango_dev_list, node) {
+		mutex_unlock(&mango_dev_lock);
+		cancel_delayed_work_sync(&hw->thermal_work);
+		mango_dev_health_cancel(hw);
+		mutex_lock(&hw->reset_lock);
+		mutex_unlock(&hw->reset_lock);
+		mutex_lock(&mango_dev_lock);
+	}
+	mutex_unlock(&mango_dev_lock);
+}
+
 void mango_dev_exit(void)
 {
 	struct mango_dev *hw;
@@ -1438,9 +1763,6 @@ void mango_dev_exit(void)
 	bus_unregister_notifier(&platform_bus_type, &mango_dev_plt_nb);
 	bus_unregister_notifier(&pci_bus_type, &mango_dev_pci_nb);
 
-	/* Drain both inventories: unlink one entry under the lock, then tear
-	 * down its sysfs device + free it with the lock dropped
-	 * (device_unregister waits for an in-flight show() that takes the lock). */
 	for (;;) {
 		mutex_lock(&mango_dev_lock);
 		c = list_first_entry_or_null(&mango_dev_cand_list,
@@ -1462,6 +1784,7 @@ void mango_dev_exit(void)
 		mutex_unlock(&mango_dev_lock);
 		if (!hw)
 			break;
+		cancel_delayed_work_sync(&hw->thermal_work);
 		mango_dev_health_destroy(hw);
 		if (hw->dev)
 			device_unregister(hw->dev);

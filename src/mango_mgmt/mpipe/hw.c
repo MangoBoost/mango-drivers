@@ -1,40 +1,32 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * MangoBoost Management Module - MPIPE Hardware Abstraction Layer
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/kthread.h>
-#include <linux/delay.h>
 #include <linux/atomic.h>
+
+#include <mango_compat/delay.h>
 
 #include "hw.h"
 #include "../dev.h"
 #include "../regmap.h"
 #include "../transport/transport.h"
 
-/* Hardware register field layout:
- * Status register: bits [8:0] = fill level (0..256 words)
- * Control register: bits [17:9] = high watermark, bits [8:0] = low watermark */
 #define MANGO_MGMT_MPIPE_HW_STS_FILL_LEVEL_MASK GENMASK(8, 0)
 #define MANGO_MGMT_MPIPE_HW_CTRL_HIGH_WM_SHIFT 9
 
-/* Register mapping for device type -- SoC and Host use different register
- * addresses for the same logical operations (TX/RX are swapped). Resolved
- * once at init and stored as a const pointer in hw_device. */
 struct mango_mgmt_mpipe_hw_regs {
-	enum mango_mgmt_reg tx_data; /* write one word to TX queue */
-	enum mango_mgmt_reg rx_data; /* read one word from RX queue */
-	enum mango_mgmt_reg tx_status; /* TX queue fill level */
-	enum mango_mgmt_reg rx_status; /* RX queue fill level */
-	enum mango_mgmt_reg tx_ctrl; /* TX watermark thresholds */
-	enum mango_mgmt_reg rx_ctrl; /* RX watermark thresholds */
+	enum mango_mgmt_reg tx_data;
+	enum mango_mgmt_reg rx_data;
+	enum mango_mgmt_reg tx_status;
+	enum mango_mgmt_reg rx_status;
+	enum mango_mgmt_reg tx_ctrl;
+	enum mango_mgmt_reg rx_ctrl;
 };
 
-/* Register mappings for each device type (const, resolved once at init) */
 static const struct mango_mgmt_mpipe_hw_regs mango_mgmt_mpipe_hw_regs_soc = {
 	.tx_data = MGMT_REG_SOC_C2H_TX_DATA,
 	.rx_data = MGMT_REG_SOC_H2C_RX_DATA,
@@ -53,30 +45,21 @@ static const struct mango_mgmt_mpipe_hw_regs mango_mgmt_mpipe_hw_regs_host = {
 	.rx_ctrl = MGMT_REG_HOST_C2H_CTRL,
 };
 
-/* Internal structure for hardware device state */
 struct mango_mgmt_mpipe_hw_device {
-	/* Configuration - const static, held by caller */
 	const struct mango_mgmt_mpipe_hw_config *config;
 
-	/* Register mappings - points to device-specific const table */
 	const struct mango_mgmt_mpipe_hw_regs *regs;
 
-	/* IRQ counters */
 	atomic_long_t irq_count;
 	atomic_long_t tx_irq_count;
 	atomic_long_t rx_irq_count;
 
-	/* Current watermarks for shared IRQ handler dispatch.
-	 * tx_low_wm=0 means TX IRQ disabled; rx_high_wm=QUEUE_SIZE means
-	 * RX IRQ disabled.  Updated by enable/disable_*_irq. */
 	atomic_t tx_low_wm;
 	atomic_t rx_high_wm;
 
-	/* Polling fallback when the transport has no IRQ */
 	struct task_struct *poll_thread;
 
 #ifdef DEBUG_MANGO_MGMT_MPIPE
-	/* Debug: capture first page of TX/RX words */
 	struct {
 		struct mango_mgmt_mpipe_hw_trace {
 			u32 *buf;
@@ -86,11 +69,6 @@ struct mango_mgmt_mpipe_hw_device {
 	} trace;
 #endif
 };
-
-/* ============================================================================
- * Private Watermark Functions
- * ============================================================================
- */
 
 static void mango_mgmt_mpipe_hw_set_tx_watermarks(struct mango_mgmt_dev *dev,
 						  u32 high_wm, u32 low_wm)
@@ -116,24 +94,17 @@ static void mango_mgmt_mpipe_hw_set_rx_watermarks(struct mango_mgmt_dev *dev,
 	mango_mgmt_regmap_write(dev, reg, ctrl_val);
 }
 
-/* ============================================================================
- * Queue Introspection
- * ============================================================================
- */
-
 size_t mango_mgmt_mpipe_hw_tx_available(struct mango_mgmt_dev *dev)
 {
 	struct mango_mgmt_mpipe_hw_device *hw = dev->mgmt.hw;
 	u32 status = mango_mgmt_regmap_read(dev, hw->regs->tx_status);
 	u32 fill_level;
 
-	/* Handle hardware error: if register reads as -1, no space available */
 	if (status == (u32)-1)
 		return 0;
 
 	fill_level = status & MANGO_MGMT_MPIPE_HW_STS_FILL_LEVEL_MASK;
 
-	/* TX available = free space in queue (queue size - current fill level) */
 	return (MANGO_MGMT_MPIPE_QUEUE_SIZE - fill_level);
 }
 
@@ -142,18 +113,11 @@ size_t mango_mgmt_mpipe_hw_rx_available(struct mango_mgmt_dev *dev)
 	struct mango_mgmt_mpipe_hw_device *hw = dev->mgmt.hw;
 	u32 status = mango_mgmt_regmap_read(dev, hw->regs->rx_status);
 
-	/* Handle hardware error: if register reads as -1, no data available */
 	if (status == (u32)-1)
 		return 0;
 
-	/* RX available = data currently in queue (fill level) */
 	return (status & MANGO_MGMT_MPIPE_HW_STS_FILL_LEVEL_MASK);
 }
-
-/* ============================================================================
- * Raw Hardware Operations
- * ============================================================================
- */
 
 #ifdef DEBUG_MANGO_MGMT_MPIPE
 #define MPIPE_TRACE_WORDS (PAGE_SIZE / sizeof(u32))
@@ -184,12 +148,6 @@ size_t mango_mgmt_mpipe_hw_rx_available(struct mango_mgmt_dev *dev)
 	} while (0)
 #endif
 
-/* Wire-XOR: applied to every word entering/leaving the FIFO.
- *
- * The MPIPE HW returns this value when reading an empty FIFO (verified
- * in MB-Shell mpipe.cpp); choosing it as the wire mask makes any stray
- * empty-read decode as the upper-layer sentinel (0) — recoverable via
- * resync, never data corruption. */
 #define MPIPE_WIRE_XOR 0xDEADBEEFu
 
 void mango_mgmt_mpipe_hw_send(struct mango_mgmt_dev *dev, u32 data)
@@ -226,42 +184,24 @@ u32 mango_mgmt_mpipe_hw_recv(struct mango_mgmt_dev *dev)
 	return wire ^ MPIPE_WIRE_XOR;
 }
 
-/* ============================================================================
- * IRQ Handler and Event Dispatchers
- * ============================================================================
- */
-
-/* Event handler: TX - called by IRQ handler or TX poller */
 static void mango_mgmt_mpipe_hw_event_handler_tx(struct mango_mgmt_dev *dev)
 {
 	struct mango_mgmt_mpipe_hw_device *hw = dev->mgmt.hw;
 
-	/* Call registered TX callback (netdev layer) to wake the TX kthread */
 	if (hw->config->tx_callback) {
 		hw->config->tx_callback(dev);
 	}
 }
 
-/* Event handler: RX - called by IRQ handler or RX poller */
 static void mango_mgmt_mpipe_hw_event_handler_rx(struct mango_mgmt_dev *dev)
 {
 	struct mango_mgmt_mpipe_hw_device *hw = dev->mgmt.hw;
 
-	/* Call registered RX callback (netdev layer) to wake the RX kthread */
 	if (hw->config->rx_callback) {
 		hw->config->rx_callback(dev);
 	}
 }
 
-/* Shared IRQ handler: checks TX/RX fill levels against stored watermarks.
- * Used by MMIO (single IRQ) and the polling fallback kthread.
- *
- * The MMIO IRQ line carries all FIFO events (TX Low-WM, RX High-WM,
- * etc.) ORed together.  When the netdev layer isn't actively waiting
- * on a direction it disarms the watermark; we check the atomic first
- * and skip the corresponding *_status MMIO read when disabled, so an
- * RX-only interrupt doesn't pay for a TX status read (and vice
- * versa). */
 void mango_mgmt_mpipe_hw_irq_handler(struct mango_mgmt_dev *dev)
 {
 	struct mango_mgmt_mpipe_hw_device *hw = dev->mgmt.hw;
@@ -269,7 +209,6 @@ void mango_mgmt_mpipe_hw_irq_handler(struct mango_mgmt_dev *dev)
 
 	atomic_long_inc(&hw->irq_count);
 
-	/* TX: watermark crossed? (fill dropped below low_wm → space freed) */
 	tx_wm = atomic_read(&hw->tx_low_wm);
 	if (tx_wm > 0) {
 		u32 tx_fill = mango_mgmt_regmap_read(dev, hw->regs->tx_status) &
@@ -281,7 +220,6 @@ void mango_mgmt_mpipe_hw_irq_handler(struct mango_mgmt_dev *dev)
 		}
 	}
 
-	/* RX: watermark crossed? (fill rose above high_wm → data arrived) */
 	rx_wm = atomic_read(&hw->rx_high_wm);
 	if ((u32)rx_wm < MANGO_MGMT_MPIPE_QUEUE_SIZE) {
 		u32 rx_fill = mango_mgmt_regmap_read(dev, hw->regs->rx_status) &
@@ -294,10 +232,23 @@ void mango_mgmt_mpipe_hw_irq_handler(struct mango_mgmt_dev *dev)
 	}
 }
 
-/* ============================================================================
- * IRQ Enable Functions
- * ============================================================================
- */
+void mango_mgmt_mpipe_hw_tx_irq(struct mango_mgmt_dev *dev)
+{
+	struct mango_mgmt_mpipe_hw_device *hw = dev->mgmt.hw;
+
+	atomic_long_inc(&hw->irq_count);
+	atomic_long_inc(&hw->tx_irq_count);
+	mango_mgmt_mpipe_hw_event_handler_tx(dev);
+}
+
+void mango_mgmt_mpipe_hw_rx_irq(struct mango_mgmt_dev *dev)
+{
+	struct mango_mgmt_mpipe_hw_device *hw = dev->mgmt.hw;
+
+	atomic_long_inc(&hw->irq_count);
+	atomic_long_inc(&hw->rx_irq_count);
+	mango_mgmt_mpipe_hw_event_handler_rx(dev);
+}
 
 void mango_mgmt_mpipe_hw_enable_tx_irq(struct mango_mgmt_dev *dev,
 				       u16 threshold)
@@ -311,7 +262,6 @@ void mango_mgmt_mpipe_hw_enable_tx_irq(struct mango_mgmt_dev *dev,
 	threshold = clamp_t(u16, threshold, 1, MANGO_MGMT_MPIPE_QUEUE_SIZE);
 	low_wm = MANGO_MGMT_MPIPE_QUEUE_SIZE - threshold + 1;
 
-	/* Store watermark for shared IRQ handler + poll thread dispatch */
 	atomic_set(&hw->tx_low_wm, (int)low_wm);
 	mango_mgmt_mpipe_hw_set_tx_watermarks(dev, MANGO_MGMT_MPIPE_QUEUE_SIZE,
 					      low_wm);
@@ -351,11 +301,6 @@ void mango_mgmt_mpipe_hw_disable_rx_irq(struct mango_mgmt_dev *dev)
 					      0);
 }
 
-/* ============================================================================
- * Debug Stats Accessors
- * ============================================================================
- */
-
 size_t mango_mgmt_mpipe_hw_tx_fill(struct mango_mgmt_dev *dev)
 {
 	return MANGO_MGMT_MPIPE_QUEUE_SIZE -
@@ -385,26 +330,18 @@ long mango_mgmt_mpipe_hw_rx_irq_count(struct mango_mgmt_dev *dev)
 	return hw ? atomic_long_read(&hw->rx_irq_count) : 0;
 }
 
-/* ============================================================================
- * Initialization and Cleanup
- * ============================================================================
- */
-
-/* Default config - all callbacks disabled */
 static const struct mango_mgmt_mpipe_hw_config
 	mango_mgmt_mpipe_hw_default_config = {
 		.tx_callback = NULL,
 		.rx_callback = NULL,
 	};
 
-/* Polling fallback: call shared IRQ handler at ~100μs intervals.
- * Used when transport has no HW IRQ (e.g., MMIO without DT interrupt). */
 static int mpipe_hw_poll_thread(void *data)
 {
 	struct mango_mgmt_dev *dev = data;
 
 	while (!kthread_should_stop()) {
-		usleep_range(100, 200);
+		mango_compat_usleep_range_idle(100, 200);
 		mango_mgmt_mpipe_hw_irq_handler(dev);
 	}
 	return 0;
@@ -419,22 +356,18 @@ int mango_mgmt_mpipe_hw_init(struct mango_mgmt_dev *dev,
 	if (!hw)
 		return -ENOMEM;
 
-	/* Use provided config or default (all callbacks disabled) */
 	hw->config = config ?: &mango_mgmt_mpipe_hw_default_config;
 
-	/* Select register mapping based on device type (const table) */
 	hw->regs = mango_mgmt_transport_is_soc_device(dev)
 			   ? &mango_mgmt_mpipe_hw_regs_soc
 			   : &mango_mgmt_mpipe_hw_regs_host;
 
-	/* Watermarks: disabled by default (kthreads arm them on demand) */
 	atomic_set(&hw->tx_low_wm, 0);
 	atomic_set(&hw->rx_high_wm, (int)MANGO_MGMT_MPIPE_QUEUE_SIZE);
 
 	dev->mgmt.hw = hw;
 
 #ifdef DEBUG_MANGO_MGMT_MPIPE
-	/* Allocate trace pages for first-page capture (debug) */
 	hw->trace.TX.buf = (u32 *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
 	hw->trace.RX.buf = (u32 *)__get_free_page(GFP_KERNEL | __GFP_ZERO);
 	if (!hw->trace.TX.buf || !hw->trace.RX.buf)
@@ -452,27 +385,21 @@ void mango_mgmt_mpipe_hw_exit(struct mango_mgmt_dev *dev)
 	if (!hw)
 		return;
 
-	/* Leave the watermarks disarmed for the next owner. */
 	mango_mgmt_mpipe_hw_disable_tx_irq(dev);
 	mango_mgmt_mpipe_hw_disable_rx_irq(dev);
 
 #ifdef DEBUG_MANGO_MGMT_MPIPE
-	/* Dump trace pages on unload (skip if already dumped inline) */
 	mpipe_hw_trace_dump(dev, hw, TX);
 	mpipe_hw_trace_dump(dev, hw, RX);
 
-	/* Free trace pages */
 	free_page((unsigned long)hw->trace.TX.buf);
 	free_page((unsigned long)hw->trace.RX.buf);
 #endif
 
-	/* Cleanup */
 	kfree(hw);
 	dev->mgmt.hw = NULL;
 }
 
-/* Without an IRQ source or this thread nothing drains the FIFO, so a
- * failure here is the link's failure. */
 int mango_mgmt_mpipe_hw_poll_start(struct mango_mgmt_dev *dev)
 {
 	struct mango_mgmt_mpipe_hw_device *hw = dev->mgmt.hw;

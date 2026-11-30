@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * smi_pub.c - One published section, copied out under its own sequence.
- *
- * A reader takes the seq, the body and the seq again, and keeps a copy whose
- * seq held even throughout. The seq is one aligned load each time: a byte copy
- * of it could pair halves of two values.
- *
- * Copyright (c) 2026, MangoBoost, Inc. All rights reserved. */
+ * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
+ */
 
 #include <asm/barrier.h>
 #include <linux/errno.h>
@@ -19,44 +14,57 @@
 #include "smi_pub_sect.h"
 #include "smi_transport.h"
 
-/* Re-reads of a section the card is mid-write: odd lasts one copy, so a couple
- * is plenty; the bound keeps a card stuck mid-write from spinning a caller. */
 #define SMI_PUB_READ_TRIES (4)
 
-int smi_pub_read(struct smi_transport *tp, const struct smi_span *sec,
-		 uint32_t boot, void *dst, size_t len)
+static int smi_pub_prefix_ok(const struct smi_pub_prefix *prefix, uint32_t len)
 {
-	const struct smi_pub_sect *h = dst;
+	if (!prefix->fmt)
+		return -ENODATA;
+	if ((prefix->hdr_len < sizeof(*prefix)) || (prefix->hdr_len > len))
+		return -EPROTO;
+	return 0;
+}
+
+int smi_pub_read(struct smi_transport *tp, const struct smi_span *sec,
+		 uint32_t at, void *dst, size_t len)
+{
+	const bool whole = !at && (len >= sizeof(struct smi_pub_prefix));
+	struct smi_pub_prefix prefix;
 	unsigned int tries;
-	uint32_t at, s0, s1;
+	uint32_t seq_at, s0, s1;
 	int ret;
 
 	if (!tp || !sec || !dst)
 		return -EINVAL;
 	if (!sec->len)
 		return -EOPNOTSUPP;
-	if ((len < sizeof(*h)) || (len > sec->len))
+	if ((at > sec->len) || (len > sec->len - at))
 		return -EINVAL;
 
-	at = sec->start + offsetof(struct smi_pub_sect, seq);
+	seq_at = sec->start + offsetof(struct smi_pub_prefix, seq);
 	for (tries = 0; tries < SMI_PUB_READ_TRIES; tries++) {
-		ret = smi_transport_ro_read32(tp, at, &s0);
+		ret = smi_transport_ro_read32(tp, seq_at, &s0);
 		if (ret)
 			return ret;
 		if (!(s0 & 1u)) {
-			rmb(); /* the body after the first seq */
-			ret = smi_transport_ro_read(tp, sec->start, dst, len);
+			rmb();
+			if (!whole)
+				ret = smi_transport_ro_read(tp, sec->start,
+							    &prefix,
+							    sizeof(prefix));
+			if (!ret && len)
+				ret = smi_transport_ro_read(tp, sec->start + at,
+							    dst, len);
 			if (ret)
 				return ret;
-			rmb(); /* the second seq after the body */
-			ret = smi_transport_ro_read32(tp, at, &s1);
+			rmb();
+			ret = smi_transport_ro_read32(tp, seq_at, &s1);
 			if (ret)
 				return ret;
-			if ((s1 == s0) && (h->seq == s0)) {
-				if (!h->fmt)
-					return -ENODATA;
-				return (h->boot == boot) ? 0 : -ESTALE;
-			}
+			if (whole)
+				memcpy(&prefix, dst, sizeof(prefix));
+			if ((s1 == s0) && (prefix.seq == s0))
+				return smi_pub_prefix_ok(&prefix, sec->len);
 		}
 		cpu_relax();
 	}
@@ -64,27 +72,52 @@ int smi_pub_read(struct smi_transport *tp, const struct smi_span *sec,
 	return -EAGAIN;
 }
 
-int smi_pub_status_head(struct smi_transport *tp,
-			const struct smi_pub_layout *pub,
-			struct smi_pub_status_head *out)
+int smi_pub_get(struct smi_transport *tp, uint16_t kind, uint16_t inst,
+		uint32_t at, void *buf, size_t len)
 {
-	static const struct smi_span none;
-	const struct smi_span *sec;
+	const struct smi_pub_layout *pub = smi_transport_pub(tp);
+	const struct smi_span *sec = smi_pub_find(pub, kind, inst);
+
+	if (smi_transport_halted(tp))
+		return -ESHUTDOWN;
+	if (!sec)
+		return -EOPNOTSUPP;
+
+	return smi_pub_read(tp, sec, at, buf, len);
+}
+
+int smi_pub_card_head(struct smi_transport *tp,
+		      const struct smi_pub_layout *pub,
+		      struct smi_pub_card *out, size_t len)
+{
+	const struct smi_span *sec = smi_pub_find(pub, SMI_SECTION_CARD, 0);
 	int ret;
 
-	if (!pub || !out)
-		return -EINVAL;
-
-	sec = smi_pub_find(pub, SmiDescRegion_Status, 0);
-	if (!sec)
-		sec = &none;
-
 	memset(out, 0, sizeof(*out));
-	ret = smi_pub_read(tp, sec, pub->boot, out,
-			   min_t(size_t, sizeof(*out), sec->len));
-	if (ret)
-		return ret;
+	if (!sec)
+		return -EOPNOTSUPP;
+	ret = smi_pub_read(tp, sec, 0, out,
+			   min3(len, sizeof(*out), (size_t)sec->len));
+	return ret ? ret : smi_pub_card_ok(out, sizeof(*out));
+}
 
-	return smi_pub_accept(out, sizeof(*out), SMI_PUB_STATUS_FMT,
-			      SMI_PUB_STATUS_BASELINE);
+int smi_pub_len(struct smi_transport *tp, uint16_t kind, uint16_t inst)
+{
+	const struct smi_span *sec =
+		smi_pub_find(smi_transport_pub(tp), kind, inst);
+
+	return (sec && sec->len) ? (int)sec->len : -EOPNOTSUPP;
+}
+
+int smi_pub_log_ok(const struct smi_pub_log *head, uint32_t span)
+{
+	const struct smi_pub_array *a = &head->arr;
+
+	if (!a->prefix.seq || (a->prefix.seq & 1u))
+		return -EAGAIN;
+	if ((a->prefix.fmt != SMI_PUB_LOG_FMT) ||
+	    (a->prefix.hdr_len < SMI_PUB_LOG_MIN_BYTES) || !a->cnt ||
+	    (a->cnt & (a->cnt - 1)))
+		return -EOPNOTSUPP;
+	return smi_pub_array_ok(a, SMI_LOG_LINE_MIN_BYTES, span);
 }

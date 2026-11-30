@@ -1,12 +1,7 @@
-/**
+/*
  * Copyright (c) 2023 Advanced Micro Devices, Inc. All rights reserved.
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
  * SPDX-License-Identifier: MIT
- *
- * This file contains the user API definitions for the GCQ driver.
- *
- * @file gcq_driver.c
- *
  */
 
 #ifndef __KERNEL__
@@ -15,10 +10,6 @@
 #endif
 
 #include "gcq_internal.h"
-
-/*****************************************************************************/
-/* Defines                                                                   */
-/*****************************************************************************/
 
 #define GCQ_INSTANCE_UPPER_FIREWALL (0xBEEFCAFE)
 #define GCQ_INSTANCE_LOWER_FIREWALL (0xDEADFACE)
@@ -32,22 +23,6 @@
 
 #define CHECK_32BIT_ALIGNMENT(x) (0 == (x & 0x3))
 
-/*****************************************************************************/
-/* Enums                                                                     */
-/*****************************************************************************/
-
-/******************************************************************************/
-/* Structs                                                                    */
-/******************************************************************************/
-
-/**
- *    @struct  GCQ_PRIVATE_DATA
- *
- *    @brief   Structure to hold ths driver's private data
- *
- *    @note    Initialisation status is checked per instance.
- *
- */
 typedef struct GCQ_PRIVATE_DATA {
 	uint32_t ulUpperFirewall;
 
@@ -59,37 +34,15 @@ typedef struct GCQ_PRIVATE_DATA {
 
 } GCQ_PRIVATE_DATA;
 
-/*****************************************************************************/
-/* Local Variables                                                           */
-/*****************************************************************************/
+static GCQ_PRIVATE_DATA xLocalData = { GCQ_INSTANCE_UPPER_FIREWALL,
 
-static GCQ_PRIVATE_DATA xLocalData = {
-	GCQ_INSTANCE_UPPER_FIREWALL, /* ulUpperFirewall */
+				       GCQ_FALSE,
+				       0,
+				       { { 0 } },
 
-	GCQ_FALSE, /* ucConsumerAttached */
-	0, /* ucInstancesAllocated */
-	{ { 0 } }, /* xGCQInstances */
-
-	GCQ_INSTANCE_LOWER_FIREWALL /* ulLowerFirewall */
-};
+				       GCQ_INSTANCE_LOWER_FIREWALL };
 static GCQ_PRIVATE_DATA *pxThis = &xLocalData;
 
-/*****************************************************************************/
-/* Private Functions                                                          */
-/*****************************************************************************/
-
-/**
- *
- * @brief   Calculate the number of slots that can be allocated based on
- *          the length of the ring and the SQ & CQ slot sizes
- *
- * @param   ullRingLen is the ring buffer length
- * @param   ulSQSlotSize is the SQ slot size
- * @param   ulCQSlotSize is the CQ slot size
- *
- * @return  the number of slots that can be allocated
- *
- */
 static inline uint32_t prvulGCQAllocNumSlots(uint64_t ullRingLen,
 					     const uint32_t ulSQSlotSize,
 					     const uint32_t ulCQSlotSize)
@@ -98,10 +51,8 @@ static inline uint32_t prvulGCQAllocNumSlots(uint64_t ullRingLen,
 	uint32_t ulNumSlots = 1;
 
 	while (ulTotalLen <= ullRingLen) {
-		/* Allocate an even number of slots starting at 2 */
 		ulNumSlots <<= 1;
 
-		/* The ring length is based on the ring header plus a number of SQ/CQ slots */
 		ulTotalLen =
 			prvulGCQRingLen(ulNumSlots, ulSQSlotSize, ulCQSlotSize);
 	}
@@ -109,16 +60,6 @@ static inline uint32_t prvulGCQAllocNumSlots(uint64_t ullRingLen,
 	return (ulNumSlots >> 1);
 }
 
-/**
- *
- * @brief   Fast forward both the producer & consumer
- *
- * @param   pxGCQInstance the gcq driver instance
- * @param   pxRing the sq or cq ring buffer
- *
- * @return  N/A
- *
- */
 static inline void prvvGCQFastForward(const GCQ_INSTANCE_TYPE *pxGCQInstance,
 				      struct GCQ_RING_TYPE *pxRing)
 {
@@ -131,16 +72,6 @@ static inline void prvvGCQFastForward(const GCQ_INSTANCE_TYPE *pxGCQInstance,
 				pxGCQInstance->xGCQFlags, pxRing);
 }
 
-/**
- *
- * @brief   Check if the producer has any more free slots
- *
- * @param   pxGCQInstance the gcq driver instance
- * @param   pxRing the sq or cq ring buffer
- *
- * @return  returns true if can produce
- *
- */
 static inline uint32_t
 prvucGCQCanProduce(const GCQ_INSTANCE_TYPE *pxGCQInstance,
 		   struct GCQ_RING_TYPE *pxRing)
@@ -162,16 +93,6 @@ prvucGCQCanProduce(const GCQ_INSTANCE_TYPE *pxGCQInstance,
 	return (ulStatus);
 }
 
-/**
- *
- * @brief   Check if the consumer has data that can be consumed
- *
- * @param   pxGCQInstance the gcq driver instance
- * @param   pxRing the sq or cq ring buffer
- *
- * @return  returns GCQ_TRUE if data can be consumed
- *
- */
 static inline uint32_t
 prvucGCQCanConsume(const GCQ_INSTANCE_TYPE *pxGCQInstance,
 		   struct GCQ_RING_TYPE *pxRing)
@@ -180,7 +101,6 @@ prvucGCQCanConsume(const GCQ_INSTANCE_TYPE *pxGCQInstance,
 
 	if ((GCQ_FALSE == CHECK_NULL(pxGCQInstance)) ||
 	    (GCQ_FALSE == CHECK_NULL(pxRing))) {
-		/* Check for errors */
 		uint32_t ulSqTailPointer =
 			pxGCQInstance->pxGCQIOAccess->xGCQReadReg32(
 				pxGCQInstance->ullBaseAddr +
@@ -207,17 +127,6 @@ prvucGCQCanConsume(const GCQ_INSTANCE_TYPE *pxGCQInstance,
 	return (ulStatus);
 }
 
-/**
- *
- * @brief   Set consumed to be the same as produced to ignore any existing
- *          commands.
- *
- * @param   pxGCQInstance the gcq driver instance
- * @param   pxRing the sq or cq ring buffer
- *
- * @return  N/A
- *
- */
 static inline void prvvGCQSoftReset(const GCQ_INSTANCE_TYPE *pxGCQInstance,
 				    struct GCQ_RING_TYPE *pxRing)
 {
@@ -231,17 +140,6 @@ static inline void prvvGCQSoftReset(const GCQ_INSTANCE_TYPE *pxGCQInstance,
 				 pxGCQInstance->xGCQFlags, pxRing);
 }
 
-/**
- *
- * @brief   Attempt to add data into the producer, can fail if no more
- *          free slots
- *
- * @param   pxGCQInstance the gcq driver instance
- * @param   ullSlotAddr is the slot address
- *
- * @return  returns GCQ_TRUE if produced else error
- *
- */
 static inline GCQ_ERRORS_TYPE prvxGCQProduce(GCQ_INSTANCE_TYPE *pxGCQInstance,
 					     uint64_t *ullSlotAddr)
 {
@@ -254,10 +152,8 @@ static inline GCQ_ERRORS_TYPE prvxGCQProduce(GCQ_INSTANCE_TYPE *pxGCQInstance,
 	if (GCQ_ERRORS_NONE == xStatus) {
 		struct GCQ_RING_TYPE *pxRing = NULL;
 
-		/* Bind into the correct ring buffer */
 		pxRing = pxGCQInstance->pxGCQProducer;
 
-		/* Check if there is a free slot */
 		if (GCQ_TRUE ==
 		    likely(prvucGCQCanProduce(pxGCQInstance, pxRing))) {
 			*ullSlotAddr = prvullGCQRingGetSlotPtrProduced(pxRing);
@@ -270,17 +166,6 @@ static inline GCQ_ERRORS_TYPE prvxGCQProduce(GCQ_INSTANCE_TYPE *pxGCQInstance,
 	return xStatus;
 }
 
-/**
- *
- * @brief   Attempt to consume data from the consumer, can fail is no data
- *          is available to read
- *
- * @param   pxGCQInstance the gcq driver instance
- * @param   ullSlotAddr is the slot address
- *
- * @return  returns GCQ_TRUE if consumed else error
- *
- */
 static inline GCQ_ERRORS_TYPE prvxGCQConsume(GCQ_INSTANCE_TYPE *pxGCQInstance,
 					     uint64_t *ullSlotAddr)
 {
@@ -293,7 +178,6 @@ static inline GCQ_ERRORS_TYPE prvxGCQConsume(GCQ_INSTANCE_TYPE *pxGCQInstance,
 	if (GCQ_ERRORS_NONE == xStatus) {
 		struct GCQ_RING_TYPE *pxRing = NULL;
 
-		/* Bind into the correct ring */
 		pxRing = pxGCQInstance->pxGCQConsumer;
 
 		if (GCQ_TRUE ==
@@ -308,15 +192,6 @@ static inline GCQ_ERRORS_TYPE prvxGCQConsume(GCQ_INSTANCE_TYPE *pxGCQInstance,
 	return xStatus;
 }
 
-/**
- *
- * @brief   Attempt to find an uninitialized GCQ instance
- *
- * @param   ppxGCQInstance variable to store the gcq driver instance
- *
- * @return  returns GCQ_ERRORS_NONE if instance found, error otherwise
- *
- */
 static inline GCQ_ERRORS_TYPE
 prviGCQFindNextFreeInstance(struct GCQ_INSTANCE_TYPE **ppxGCQInstance)
 {
@@ -340,15 +215,6 @@ prviGCQFindNextFreeInstance(struct GCQ_INSTANCE_TYPE **ppxGCQInstance)
 	return xStatus;
 }
 
-/*****************************************************************************/
-/* Public Functions                                                          */
-/*****************************************************************************/
-
-/**
- *
- * @brief    Initialise the GCQ standalone driver
- *
- */
 GCQ_ERRORS_TYPE xGCQInit(struct GCQ_INSTANCE_TYPE **ppxGCQInstance,
 			 const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess,
 			 GCQ_MODE_TYPE xMode, GCQ_INTERRUPT_MODE_TYPE xIntMode,
@@ -373,12 +239,10 @@ GCQ_ERRORS_TYPE xGCQInit(struct GCQ_INSTANCE_TYPE **ppxGCQInstance,
 			xStatus = GCQ_ERRORS_INVALID_ARG;
 		}
 
-		/* Find the next free instance */
 		if (GCQ_ERRORS_NONE == xStatus) {
 			xStatus = prviGCQFindNextFreeInstance(ppxGCQInstance);
 		}
 
-		/* Slot Validation */
 		if (GCQ_ERRORS_NONE == xStatus) {
 			if ((ulSQSlotSize % sizeof(uint32_t)) ||
 			    (ulCQSlotSize % sizeof(uint32_t))) {
@@ -403,12 +267,10 @@ GCQ_ERRORS_TYPE xGCQInit(struct GCQ_INSTANCE_TYPE **ppxGCQInstance,
 			}
 		}
 
-		/* Populate the Instance data */
 		if (GCQ_ERRORS_NONE == xStatus) {
 			uint64_t ullCQProduced = 0;
 			uint64_t ullSQProduced = 0;
 
-			/* Init IP block and configure interrupt mode */
 			xGCQHWInit(xMode, ullBaseAddr, ullRingAddr,
 				   pxGCQIOAccess);
 			xGCQHWConfigureInterruptMode(
@@ -419,12 +281,10 @@ GCQ_ERRORS_TYPE xGCQInit(struct GCQ_INSTANCE_TYPE **ppxGCQInstance,
 					ulCQSlotSize;
 				(*ppxGCQInstance)->ulConsumerSlotSize =
 					ulSQSlotSize;
-				/* In producer mode we produce onto the CQ and consume from the SQ */
 				(*ppxGCQInstance)->pxGCQProducer =
 					&(*ppxGCQInstance)->xGCQCq;
 				(*ppxGCQInstance)->pxGCQConsumer =
 					&(*ppxGCQInstance)->xGCQSq;
-				/* Set the producer address based on producer AXI register map */
 				ullCQProduced = (ullBaseAddr +
 						 GCQ_PRODUCER_SQ_TAIL_POINTER);
 				ullSQProduced = (ullBaseAddr +
@@ -434,21 +294,17 @@ GCQ_ERRORS_TYPE xGCQInit(struct GCQ_INSTANCE_TYPE **ppxGCQInstance,
 					ulSQSlotSize;
 				(*ppxGCQInstance)->ulConsumerSlotSize =
 					ulCQSlotSize;
-				/* In consumer mode we produce onto the SQ and consume from the CQ */
 				(*ppxGCQInstance)->pxGCQProducer =
 					&(*ppxGCQInstance)->xGCQSq;
 				(*ppxGCQInstance)->pxGCQConsumer =
 					&(*ppxGCQInstance)->xGCQCq;
-				/* Set the producer address based on consumer AXI register map */
 				ullCQProduced = (ullBaseAddr +
 						 GCQ_CONSUMER_SQ_TAIL_POINTER);
 				ullSQProduced = (ullBaseAddr +
 						 GCQ_CONSUMER_CQ_TAIL_POINTER);
 			}
 
-			/* Check if memory pointers are being used and override */
 			if (GCQ_FEATURES_IS_IN_MEM_PTR(xflags)) {
-				/* Passed-in SQ/CQ producer pointer will be ignored. */
 				ullSQProduced = ullRingAddr +
 						offsetof(struct GCQ_HEADER_TYPE,
 							 ulHdrSQProduced);
@@ -457,7 +313,6 @@ GCQ_ERRORS_TYPE xGCQInit(struct GCQ_INSTANCE_TYPE **ppxGCQInstance,
 							 ulHdrCQProduced);
 			}
 
-			/* Init SQ & CQ rings */
 			GCQ_DEBUG("GCQ Init Ring SQ\r\n");
 			prvvGCQInitRing(
 				*ppxGCQInstance, &(*ppxGCQInstance)->xGCQSq,
@@ -489,7 +344,6 @@ GCQ_ERRORS_TYPE xGCQInit(struct GCQ_INSTANCE_TYPE **ppxGCQInstance,
 			(*ppxGCQInstance)->ulLowerFirewall =
 				GCQ_INSTANCE_LOWER_FIREWALL;
 
-			/* If producer mode then populate the header onto the ring */
 			if (GCQ_MODE_TYPE_PRODUCER_MODE == xMode) {
 				xGCQHeader.ulHdrMagic = 0;
 				xGCQHeader.ulHdrVersion = GCQ_VERSION;
@@ -506,7 +360,6 @@ GCQ_ERRORS_TYPE xGCQInit(struct GCQ_INSTANCE_TYPE **ppxGCQInstance,
 				xGCQHeader.ulHdrSQConsumed = 0;
 				xGCQHeader.ulHdrCQConsumed = 0;
 
-				/* Write the header to the ring buffer */
 				prvvGCQCopyToRing(
 					pxGCQIOAccess, (uint8_t *)&xGCQHeader,
 					ullRingAddr,
@@ -516,7 +369,6 @@ GCQ_ERRORS_TYPE xGCQInit(struct GCQ_INSTANCE_TYPE **ppxGCQInstance,
 				prvvGCQSoftReset((*ppxGCQInstance),
 						 &(*ppxGCQInstance)->xGCQCq);
 
-				/* Write the magic number to confirm the header is fully initialized */
 				xGCQHeader.ulHdrMagic = GCQ_ALLOC_MAGIC;
 				prvvGCQCopyToRing(pxGCQIOAccess,
 						  (uint8_t *)&xGCQHeader,
@@ -524,7 +376,6 @@ GCQ_ERRORS_TYPE xGCQInit(struct GCQ_INSTANCE_TYPE **ppxGCQInstance,
 						  sizeof(uint32_t));
 			}
 
-			/* Set flag to show initialisation complete */
 			(*ppxGCQInstance)->iInitialised = GCQ_TRUE;
 			pxThis->ucInstancesAllocated++;
 		}
@@ -533,11 +384,6 @@ GCQ_ERRORS_TYPE xGCQInit(struct GCQ_INSTANCE_TYPE **ppxGCQInstance,
 	return xStatus;
 }
 
-/**
- *
- * @brief    De-initialise a GCQ driver instance
- *
- */
 GCQ_ERRORS_TYPE xGCQDeinit(struct GCQ_INSTANCE_TYPE *pxGCQInstance)
 {
 	GCQ_ERRORS_TYPE xStatus = GCQ_ERRORS_INVALID_ARG;
@@ -558,12 +404,6 @@ GCQ_ERRORS_TYPE xGCQDeinit(struct GCQ_INSTANCE_TYPE *pxGCQInstance)
 	return xStatus;
 }
 
-/**
- *
- * @brief    Attempt to attach to the consumer, needs to be called before
- *           data can be consumed.
- *
- */
 GCQ_ERRORS_TYPE xGCQAttachConsumer(struct GCQ_INSTANCE_TYPE *pxGCQInstance)
 {
 	GCQ_ERRORS_TYPE xStatus = GCQ_ERRORS_INVALID_ARG;
@@ -580,13 +420,11 @@ GCQ_ERRORS_TYPE xGCQAttachConsumer(struct GCQ_INSTANCE_TYPE *pxGCQInstance)
 		}
 
 		if (GCQ_ERRORS_NONE == xStatus) {
-			/* Copy header from the ring buffer */
 			prvvGCQCopyFromRing(pxGCQInstance->pxGCQIOAccess,
 					    (uint8_t *)&xGCQHeader,
 					    pxGCQInstance->ullRingAddr,
 					    sizeof(uint32_t));
 
-			/* Magic number must show up to confirm the header is fully initialized */
 			if (xGCQHeader.ulHdrMagic != GCQ_ALLOC_MAGIC) {
 				GCQ_DEBUG(
 					"ring magic not ready: got 0x%lx expected 0x%lx (producer not up yet)\r\n",
@@ -596,7 +434,6 @@ GCQ_ERRORS_TYPE xGCQAttachConsumer(struct GCQ_INSTANCE_TYPE *pxGCQInstance)
 			}
 		}
 
-		/* Check the version within the header is as expected */
 		if (GCQ_ERRORS_NONE == xStatus) {
 			prvvGCQCopyFromRing(pxGCQInstance->pxGCQIOAccess,
 					    (uint8_t *)&xGCQHeader,
@@ -617,7 +454,6 @@ GCQ_ERRORS_TYPE xGCQAttachConsumer(struct GCQ_INSTANCE_TYPE *pxGCQInstance)
 			}
 		}
 
-		/* Validate the number of slots matches */
 		if (GCQ_ERRORS_NONE == xStatus) {
 			uint32_t ullHdrNumSlots = xGCQHeader.ulHdrSlotNum;
 			uint32_t ullNumSlots =
@@ -631,7 +467,6 @@ GCQ_ERRORS_TYPE xGCQAttachConsumer(struct GCQ_INSTANCE_TYPE *pxGCQInstance)
 			}
 		}
 
-		/* Validate the slot size matches */
 		if (GCQ_ERRORS_NONE == xStatus) {
 			uint32_t ulHdrSlotSize = xGCQHeader.ulHdrSQSlotSize;
 			uint32_t ulRingSlotSize =
@@ -650,7 +485,6 @@ GCQ_ERRORS_TYPE xGCQAttachConsumer(struct GCQ_INSTANCE_TYPE *pxGCQInstance)
 			prvvGCQFastForward(pxGCQInstance,
 					   &pxGCQInstance->xGCQCq);
 
-			/* Set flag to show now attached */
 			pxThis->ucConsumerAttached = GCQ_TRUE;
 		}
 	}
@@ -658,11 +492,6 @@ GCQ_ERRORS_TYPE xGCQAttachConsumer(struct GCQ_INSTANCE_TYPE *pxGCQInstance)
 	return xStatus;
 }
 
-/**
- *
- * @brief    Function to consume data from the ring buffer
- *
- */
 GCQ_ERRORS_TYPE xGCQConsumeData(struct GCQ_INSTANCE_TYPE *pxGCQInstance,
 				uint8_t *pucData, uint32_t ulDataLen)
 {
@@ -702,7 +531,6 @@ GCQ_ERRORS_TYPE xGCQConsumeData(struct GCQ_INSTANCE_TYPE *pxGCQInstance,
 		}
 
 		if (GCQ_ERRORS_NONE == xStatus) {
-			/* Attempt to consume data if any is available */
 			xStatus = prvxGCQConsume(pxGCQInstance, &ullSlotAddr);
 		}
 
@@ -711,7 +539,6 @@ GCQ_ERRORS_TYPE xGCQConsumeData(struct GCQ_INSTANCE_TYPE *pxGCQInstance,
 			GCQ_DEBUG("Read data from slot addr:0x%llx len:%ld\r\n",
 				  ullSlotAddr, ulDataLen);
 
-			/* Process the data & populate the return buffer */
 			for (offset = 0; offset < ulDataLen; offset += 4) {
 				*(uint32_t *)(pucData + offset) =
 					pxGCQInstance->pxGCQIOAccess
@@ -722,14 +549,12 @@ GCQ_ERRORS_TYPE xGCQConsumeData(struct GCQ_INSTANCE_TYPE *pxGCQInstance,
 					  *(uint32_t *)(pucData + offset));
 			}
 
-			/* Notify the peer the data has been consumed */
 			prvvGCQRingWriteConsumed(pxGCQInstance->pxGCQIOAccess,
 						 pxGCQInstance->xGCQFlags,
 						 pxGCQInstance->pxGCQConsumer);
 
 			if ((GCQ_INTERRUPT_MODE_INTERRUPT_REG ==
 			     pxGCQInstance->xIntMode)) {
-				/* Once triggered the interrupt is cleared by reading the interrupt status field */
 				xStatus = xGCQHWClearInterrupt(
 					pxGCQInstance->xMode,
 					pxGCQInstance->ullBaseAddr,
@@ -741,11 +566,6 @@ GCQ_ERRORS_TYPE xGCQConsumeData(struct GCQ_INSTANCE_TYPE *pxGCQInstance,
 	return xStatus;
 }
 
-/**
- *
- * @brief    Function to provide data and populate the ring buffer
- *
- */
 GCQ_ERRORS_TYPE xGCQProduceData(struct GCQ_INSTANCE_TYPE *pxGCQInstance,
 				uint8_t *pucData, uint32_t ulDataLen)
 {
@@ -824,11 +644,6 @@ GCQ_ERRORS_TYPE xGCQProduceData(struct GCQ_INSTANCE_TYPE *pxGCQInstance,
 	return xStatus;
 }
 
-/**
- *
- * @brief    Sets this modules version information
- *
- */
 int iGCQGetVersion(GCQ_VERSION_TYPE *pxVersion)
 {
 	int iStatus = GCQ_ERRORS_INVALID_ARG;

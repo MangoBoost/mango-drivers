@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module - API Device Registry + RPC Lifecycle
- *
- * Owns the global device xarray, init/exit lifecycle, RPC startup,
- * SoC-side handler registration, and utility functions (device lookup,
- * EEPROM, SoC IP).
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -18,29 +12,24 @@
 
 #include "internal.h"
 #include "api.h"
+#include <linux/io.h>
+#include <linux/pci.h>
+
+#include "../regmap.h"
 #include "../transport/transport.h"
+#include "../transport/pcie.h"
 #include "../mpipe/nat.h"
 #include "../smi_glue.h"
 
-/* ===== Global xarray definition ===== */
-
 DEFINE_XARRAY(mango_mgmt_device_xa);
-
-/* ===== Project registry =====
- * Serialized by mango_mgmt_projects_lock.  Readers take rcu_read_lock
- * around rcu_dereference() of a slot pointer.
- */
 
 struct mango_mgmt_project __rcu *mango_mgmt_projects[MANGO_MGMT_PRJ_MAX];
 DEFINE_MUTEX(mango_mgmt_projects_lock);
-
-/* ===== RPC IP-change callback (called from work item context) ===== */
 
 static void mango_mgmt_rpc_on_ip_change(void *ctx, __be32 new_soc_ext)
 {
 	struct mango_mgmt_device_entry *entry = ctx;
 
-	/* Tear down old RPC client */
 	mango_mgmt_rpc_client_exit(&entry->fwd_rpc);
 
 	if (new_soc_ext == MANGO_MGMT_IP_UNSET) {
@@ -49,7 +38,6 @@ static void mango_mgmt_rpc_on_ip_change(void *ctx, __be32 new_soc_ext)
 		return;
 	}
 
-	/* Recreate with new SoC external IP */
 	if (mango_mgmt_rpc_client_init(entry->mgmt_dev, &entry->fwd_rpc,
 				       new_soc_ext, mango_mgmt_rpc_port))
 		dev_err(entry->mgmt_dev->dev,
@@ -59,13 +47,6 @@ static void mango_mgmt_rpc_on_ip_change(void *ctx, __be32 new_soc_ext)
 			 "RPC: reconnected to new SoC IP %pI4\n", &new_soc_ext);
 }
 
-/* ===== RPC startup kthread =====
- *
- * SoC: starts RPC server immediately (SoC has IP from systemd-networkd).
- * Host: waits for link_ready (user must assign IP first), then starts
- *       RPC client to the auto-derived SoC external IP.
- */
-
 static int mango_mgmt_rpc_startup_kthread(void *data)
 {
 	struct mango_mgmt_device_entry *entry = data;
@@ -74,7 +55,6 @@ static int mango_mgmt_rpc_startup_kthread(void *data)
 	int ret;
 
 	if (is_soc) {
-		/* SoC: serve forward-channel RPC on :1023 */
 		ret = mango_mgmt_rpc_server_init(mgmt_dev, &entry->fwd_rpc,
 						 mango_mgmt_rpc_port,
 						 &mango_mgmt_fwd_svc_version);
@@ -84,7 +64,6 @@ static int mango_mgmt_rpc_startup_kthread(void *data)
 		else
 			mango_mgmt_rpc_set_server_entry(entry);
 	} else {
-		/* Host: wait for user to assign IP (NAT ready gate) */
 		struct mango_mgmt_mpipe_nat *nat =
 			mango_mgmt_mpipe_get_nat(mgmt_dev);
 		long ext;
@@ -108,7 +87,6 @@ static int mango_mgmt_rpc_startup_kthread(void *data)
 			dev_err(mgmt_dev->dev,
 				"RPC: forward client init failed (%d)\n", ret);
 
-		/* Register for IP-change notifications */
 		nat->on_ip_change = mango_mgmt_rpc_on_ip_change;
 		nat->on_ip_change_ctx = entry;
 	}
@@ -117,15 +95,15 @@ static int mango_mgmt_rpc_startup_kthread(void *data)
 		 is_soc ? "SoC" : "Host");
 
 park:
-	/* Park until kthread_stop() is called during device removal.
-	 * The thread must not exit on its own — api_exit relies on
-	 * kthread_stop() which is only safe on a live task_struct. */
-	while (!kthread_should_stop())
-		schedule_timeout_interruptible(MAX_SCHEDULE_TIMEOUT);
+	for (;;) {
+		set_current_state(TASK_INTERRUPTIBLE);
+		if (kthread_should_stop())
+			break;
+		schedule();
+	}
+	__set_current_state(TASK_RUNNING);
 	return 0;
 }
-
-/* ===== Lifecycle: init / exit / module_exit ===== */
 
 int mango_mgmt_api_init(struct mango_mgmt_dev *mgmt_dev)
 {
@@ -142,8 +120,6 @@ int mango_mgmt_api_init(struct mango_mgmt_dev *mgmt_dev)
 	entry->mgmt_dev = mgmt_dev;
 	entry->devid = mgmt_dev->mgmt.devid;
 
-	/* Start RPC startup kthread (waits for mpipe, then inits RPC).
-	 * The thread parks after setup until kthread_stop() in api_exit. */
 	entry->rpc_startup_thread =
 		kthread_run(mango_mgmt_rpc_startup_kthread, entry,
 			    "mango_mgmt_rpc/%d", mgmt_dev->mgmt.devid);
@@ -171,8 +147,6 @@ int mango_mgmt_api_init(struct mango_mgmt_dev *mgmt_dev)
 			mgmt_dev->dev,
 			"meta project attach failed (%d); introspection unavailable",
 			ret);
-		/* Non-fatal: an aux module's check_soc_prj_* will return
-		 * false, forcing host-mode fallback. */
 	}
 
 	dev_info(mgmt_dev->dev, "API initialized (devid=%d)",
@@ -194,33 +168,21 @@ void mango_mgmt_api_exit(struct mango_mgmt_dev *mgmt_dev)
 		u32 prj_id, port;
 		bool had_instances = false;
 
-		/* Detach meta first so its priv no longer points into this
-		 * entry while other teardown runs.  Operates on the entry
-		 * pointer directly — the entry is already out of the
-		 * xarray at this point. */
 		mango_mgmt_meta_detach_dev(entry);
 
-		/* Unregister IP-change callback before tearing down RPC */
 		if (nat) {
 			nat->on_ip_change = NULL;
 			nat->on_ip_change_ctx = NULL;
 		}
 
-		/* Stop the startup kthread (parked in schedule_timeout) */
 		if (entry->rpc_startup_thread)
 			kthread_stop(entry->rpc_startup_thread);
 
-		/* Clear SoC-side server context */
 		mango_mgmt_rpc_set_server_entry(NULL);
 
-		/* Shut down RPC channels */
 		mango_mgmt_rpc_client_exit(&entry->fwd_rpc);
 		mango_mgmt_rpc_server_exit(&entry->fwd_rpc);
 
-		/* Clear any project instances still bound to this entry.
-		 * An aux module that hasn't detached is a bug — WARN.  The
-		 * projects_lock also serializes against attach/detach from
-		 * other threads so the kfree below is safe. */
 		mutex_lock(&mango_mgmt_projects_lock);
 		for (prj_id = 0; prj_id < MANGO_MGMT_PRJ_MAX; prj_id++) {
 			if (rcu_dereference_protected(
@@ -272,8 +234,6 @@ void mango_mgmt_api_module_exit(void)
 	xa_destroy(&mango_mgmt_device_xa);
 }
 
-/* ===== SoC IP (from NAT) ===== */
-
 int mango_mgmt_get_soc_ip(int devid, __be32 *ip_addr, __be32 *netmask)
 {
 	struct mango_mgmt_device_entry *entry;
@@ -293,8 +253,6 @@ int mango_mgmt_get_soc_ip(int devid, __be32 *ip_addr, __be32 *netmask)
 		return -ENOLINK;
 
 	*ip_addr = nat_soc(ext);
-	/* Derive netmask from the longest common prefix between
-	 * host_ip and soc_ext — this recovers the user's prefix. */
 	{
 		__be32 h = nat_host(ext);
 		__be32 s = nat_soc(ext);
@@ -307,7 +265,80 @@ int mango_mgmt_get_soc_ip(int devid, __be32 *ip_addr, __be32 *netmask)
 }
 EXPORT_SYMBOL_GPL(mango_mgmt_get_soc_ip);
 
-/* ===== Device lookup utilities ===== */
+static const enum mango_mgmt_block
+	mango_mgmt_shell_blocks[MANGO_MGMT_SHELL_BLOCK_NUM] = {
+		[MANGO_MGMT_SHELL_SYSMAN_AGN] = MGMT_BLK_V2_SYSMAN,
+		[MANGO_MGMT_SHELL_SYSMAN_DED0] = MGMT_BLK_SYSMAN_DED0,
+		[MANGO_MGMT_SHELL_SYSMAN_DED1] = MGMT_BLK_SYSMAN_DED1,
+		[MANGO_MGMT_SHELL_PFCH_TAG0] = MGMT_BLK_PFCH_TAG0,
+		[MANGO_MGMT_SHELL_PFCH_TAG1] = MGMT_BLK_PFCH_TAG1,
+	};
+
+static struct pci_dev *mango_mgmt_shell_function(const char *mgmt_addr)
+{
+	unsigned int domain, bus, dev, fn;
+
+	if (!mgmt_addr ||
+	    sscanf(mgmt_addr, MANGO_MGMT_PCIE_ADDR_PREFIX "%x:%x:%x.%x",
+		   &domain, &bus, &dev, &fn) != 4)
+		return NULL;
+	return pci_get_domain_bus_and_slot(domain, bus, PCI_DEVFN(dev, fn));
+}
+
+static int mango_mgmt_shell_access(const char *mgmt_addr,
+				   enum mango_mgmt_shell_block blk, u64 off,
+				   u32 *val, bool write)
+{
+	struct mango_mgmt_dev *mgmt;
+	struct pci_dev *pdev;
+	void __iomem *base;
+	u64 len;
+	int err;
+
+	if (blk < 0 || blk >= MANGO_MGMT_SHELL_BLOCK_NUM || (off & 3))
+		return -EINVAL;
+	pdev = mango_mgmt_shell_function(mgmt_addr);
+	if (!pdev)
+		return -ENODEV;
+	if (pci_channel_offline(pdev)) {
+		pci_dev_put(pdev);
+		return -ENODEV;
+	}
+	device_lock(&pdev->dev);
+	if (mango_mgmt_pcie_service_locked(pdev) != MANGO_MGMT_SVC_READY) {
+		err = -ENODEV;
+		goto unlock;
+	}
+	mgmt = pci_get_drvdata(pdev);
+	err = mango_mgmt_regmap_block(mgmt, mango_mgmt_shell_blocks[blk], &base,
+				      &len);
+	if (!err && off > len - sizeof(u32))
+		err = -ERANGE;
+	if (!err) {
+		if (write)
+			writel(*val, base + off);
+		else
+			*val = readl(base + off);
+	}
+unlock:
+	device_unlock(&pdev->dev);
+	pci_dev_put(pdev);
+	return err;
+}
+
+int mango_mgmt_shell_read32(const char *mgmt_addr,
+			    enum mango_mgmt_shell_block blk, u64 off, u32 *val)
+{
+	return mango_mgmt_shell_access(mgmt_addr, blk, off, val, false);
+}
+EXPORT_SYMBOL_GPL(mango_mgmt_shell_read32);
+
+int mango_mgmt_shell_write32(const char *mgmt_addr,
+			     enum mango_mgmt_shell_block blk, u64 off, u32 val)
+{
+	return mango_mgmt_shell_access(mgmt_addr, blk, off, &val, true);
+}
+EXPORT_SYMBOL_GPL(mango_mgmt_shell_write32);
 
 int mango_mgmt_get_device_count(void)
 {
@@ -353,7 +384,6 @@ int mango_mgmt_get_devid(const char *mgmt_addr)
 		if (!mgmt_dev || !mgmt_dev->transport)
 			continue;
 
-		/* In SoC, there is only one MGMT device */
 		if (mango_mgmt_transport_is_soc_device(mgmt_dev))
 			return entry->devid;
 
@@ -379,9 +409,6 @@ struct mango_mgmt_dev *mango_mgmt_dev_by_addr(const char *hw_addr)
 	return entry ? entry->mgmt_dev : NULL;
 }
 
-/* ===== EEPROM access via SMI ===== */
-
-/* The Host-side device @devid names; EEPROM lives behind its SMI. */
 static struct mango_mgmt_dev *mango_mgmt_eeprom_dev(int devid)
 {
 	struct mango_mgmt_device_entry *entry;
@@ -428,12 +455,6 @@ int mango_mgmt_update_eeprom(int devid, u8 offset, u8 mask, u8 bits)
 	return mango_mgmt_smi_dev_eeprom_update(mgmt, offset, mask, bits);
 }
 EXPORT_SYMBOL_GPL(mango_mgmt_update_eeprom);
-
-/* ===== Project / instance lifecycle =====
- *
- * Writer serialization: mango_mgmt_projects_lock.
- * Publication to dispatcher: rcu_assign_pointer + rcu_read_lock-side read.
- * Teardown waits via synchronize_rcu() before releasing resources. */
 
 int __mango_mgmt_register_project(u32 prj_id,
 				  const struct mango_mgmt_proc_desc *ops,
@@ -488,8 +509,6 @@ void mango_mgmt_unregister_project(u32 prj_id)
 		return;
 	}
 
-	/* Auto-detach any instances the aux module neglected to release.
-	 * Each such leak is an aux-module bug -- WARN so it shows up. */
 	xa_for_each (&mango_mgmt_device_xa, index, entry) {
 		u32 port;
 
@@ -518,8 +537,6 @@ void mango_mgmt_unregister_project(u32 prj_id)
 	rcu_assign_pointer(mango_mgmt_projects[prj_id], NULL);
 	mutex_unlock(&mango_mgmt_projects_lock);
 
-	/* Drain any dispatcher that read a non-NULL pointer before the
-	 * writes above became visible. */
 	synchronize_rcu();
 	kfree(p);
 	pr_info("mango_mgmt: project %u unregistered\n", prj_id);

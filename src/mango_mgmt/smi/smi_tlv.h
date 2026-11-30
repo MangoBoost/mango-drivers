@@ -1,49 +1,24 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * smi_tlv.h - Walk a chain of {type,len} records.
- *
- * Every chain a card answers is the same encoding, so one cursor walks them
- * all. Liberal in semantics, strict in syntax: an unknown type is stepped over
- * by its length and a known record may be longer than this build compiles, but
- * a header fragment, a body past the end or a record short of its baseline is
- * a malformed chain, not an older card.
- *
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
  */
 
 #ifndef SMI_TLV_H
 #define SMI_TLV_H
 
+#include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
 #include "contract/smi/smi_abi.h"
 
-/**
- * struct smi_tlv_rec - One record: its header, and where its body is.
- * @type: the list its chain belongs to names the value.
- * @len: body bytes, which may exceed what this build knows of that type.
- * @body: the body, inside the caller's buffer.
- */
 struct smi_tlv_rec {
 	uint16_t type;
 	uint16_t len;
 	const uint8_t *body;
 };
 
-/**
- * smi_tlv_next() - Take the next record of the chain.
- * @buf: the chain's first byte.
- * @rem: bytes left; signed, so an overrun is caught rather than wrapped.
- * @at: cursor into @buf; 0 starts, left past the record taken.
- * @out: the record taken.
- *
- * Silent: it stops at anything it cannot take, and the caller judges the chain
- * once by @rem afterwards -- zero is a clean end, anything else a broken tail.
- *
- * Return: true while a record was taken.
- */
 static inline bool smi_tlv_next(const uint8_t *buf, int *rem, size_t *at,
 				struct smi_tlv_rec *out)
 {
@@ -65,24 +40,95 @@ static inline bool smi_tlv_next(const uint8_t *buf, int *rem, size_t *at,
 	return true;
 }
 
-/**
- * smi_tlv_take() - Copy a record's body into a build's own struct.
- *
- * Shorter than its baseline is a body no reader can trust; longer is read as
- * far as this build knows it, which is how a card grows a record.
- *
- * Return: true when the body was taken.
- */
-static inline bool smi_tlv_take(const struct smi_tlv_rec *r, uint16_t min,
-				void *dst, size_t cap)
+struct smi_desc_rule {
+	uint16_t min_bytes;
+	uint16_t key_bytes;
+};
+
+struct smi_desc_ref {
+	uint16_t type;
+	uint16_t len;
+	const uint8_t *body;
+	bool taken;
+};
+
+struct smi_desc_chain {
+	const uint8_t *bytes;
+	int len;
+	struct smi_desc_ref *refs;
+	uint32_t ref_cnt;
+};
+
+static inline int smi_desc_count(const uint8_t *recs, int len)
 {
-	if (r->len < min)
+	struct smi_tlv_rec r;
+	int rem = len, n = 0;
+	size_t at = 0;
+
+	while (smi_tlv_next(recs, &rem, &at, &r))
+		n++;
+	return rem ? -EPROTO : n;
+}
+
+static inline void smi_desc_refs(struct smi_desc_chain *c)
+{
+	struct smi_tlv_rec r;
+	int rem = c->len;
+	size_t at = 0;
+
+	c->ref_cnt = 0;
+	while (smi_tlv_next(c->bytes, &rem, &at, &r))
+		c->refs[c->ref_cnt++] = (struct smi_desc_ref){ .type = r.type,
+							       .len = r.len,
+							       .body = r.body };
+}
+
+static inline bool smi_desc_takes(const struct smi_desc_chain *c,
+				  const struct smi_desc_ref *r,
+				  const struct smi_desc_rule *rule)
+{
+	uint32_t i;
+
+	if (r->len < rule->min_bytes)
 		return false;
+	for (i = 0; i < c->ref_cnt; i++) {
+		const struct smi_desc_ref *o = &c->refs[i];
 
-	memset(dst, 0, cap);
-	memcpy(dst, r->body, min_t(size_t, cap, (size_t)r->len));
-
+		if ((o != r) && (o->type == r->type) &&
+		    (o->len >= rule->key_bytes) &&
+		    !memcmp(o->body, r->body, rule->key_bytes))
+			return false;
+	}
 	return true;
 }
 
-#endif /* SMI_TLV_H */
+static inline const struct smi_desc_ref *
+smi_desc_each(const struct smi_desc_chain *c, uint16_t type, uint32_t *at)
+{
+	while (*at < c->ref_cnt) {
+		const struct smi_desc_ref *r = &c->refs[(*at)++];
+
+		if ((r->type == type) && r->taken)
+			return r;
+	}
+	return NULL;
+}
+
+static inline uint32_t smi_desc_stated(const struct smi_desc_chain *c,
+				       uint16_t type)
+{
+	uint32_t i, n = 0;
+
+	for (i = 0; i < c->ref_cnt; i++)
+		n += (c->refs[i].type == type);
+	return n;
+}
+
+static inline void smi_desc_copy(void *dst, size_t cap, const uint8_t *body,
+				 uint16_t len)
+{
+	memset(dst, 0, cap);
+	memcpy(dst, body, min_t(size_t, cap, len));
+}
+
+#endif
