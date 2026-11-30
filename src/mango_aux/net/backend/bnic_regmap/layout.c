@@ -18,12 +18,12 @@ const struct mango_regcfg_group bnic_groups_base[BNIC_REG_GROUP_NUM] = {
 	[BNIC_REG_GROUP_RSS_HASH_KEY] = {
 		.slot_relative = true,
 		.stride = 0x4,
-		.bar = { .off = 0x400 },
+		.bar = { .off = 0x2000 },
 	},
 	[BNIC_REG_GROUP_RSS_INDIR] = {
 		.slot_relative = true,
 		.stride = 0x4,
-		.bar = { .off = 0x800 },
+		.bar = { .off = 0x3000 },
 	},
 };
 
