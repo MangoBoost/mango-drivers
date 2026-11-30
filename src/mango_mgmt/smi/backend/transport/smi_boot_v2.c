@@ -1,332 +1,262 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * smi_boot_v2.c - The SMID dialect: the descriptor a region writes of itself.
- *
- * A fixed block plus records, so a card can say something new without costing an older host the ring: an
- * unknown record is stepped over by its length, and an unwalkable encoding
- * still leaves the fixed block, where the ring, the data region and so a
- * reflash live.
- *
- * Copyright (c) 2026, MangoBoost, Inc. All rights reserved. */
+ * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
+ */
 
+#include <linux/device.h>
 #include <linux/errno.h>
 #include <linux/kernel.h>
 #include <linux/slab.h>
 #include <linux/stddef.h>
 
-#include "contract/smi/smi_abi.h"
+#include "contract/smi/smi_abi_v2_kernel.h"
 
-#include "smi_tlv.h" /* the one chain cursor */
+#include "smi_tlv.h"
+#include "smi_verb.h"
 
 #include "smi_boot_v2.h"
 #include "smi_boot.h"
 #include "smi_log.h"
 #include "smi_pub.h"
 #include "smi_transport.h"
+#include "smi_transport_backend.h"
 
-/* Record types and Region kinds from here are the firmware's and its tools':
- * this driver reads none of them, and INFO passes the records through. */
-#define SMI_DESC_TOOLS_TYPE (0x80u)
-
-/* The descriptor sits at the base the medium handed us, and the magic the
- * selector read is its first word. */
 #define SMI_BOOT_V2_DESC_OFF (0)
 
-/* The descriptor records attach takes, at their floors; a type with no row is
- * stepped over by its length, and one that does not repeat is taken once. */
-static const struct {
-	uint16_t min_len;
-	bool repeats;
-} smi_desc_rule[] = {
-	[SmiDesc_Region] = { SMI_DESC_REGION_BASELINE, true },
-	[SmiDesc_Log] = { SMI_DESC_LOG_BASELINE, false },
-	[SmiDesc_Build] = { SMI_DESC_BUILD_BASELINE, false },
-	[SmiDesc_Carve] = { SMI_DESC_CARVE_BASELINE, false },
-	[SmiDesc_Map] = { SMI_DESC_MAP_BASELINE, true },
-	[SmiDesc_Boot] = { SMI_DESC_BOOT_BASELINE, false },
-	[SmiDesc_Verb] = { SMI_DESC_VERB_BASELINE, true },
-	[SmiDesc_Limits] = { SMI_DESC_LIMITS_BASELINE, false },
+static const struct smi_desc_rule smi_desc_rules[] = {
+	[SMI_DESC_SECTION] = { SMI_DESC_SECTION_MIN_BYTES,
+			       SMI_DESC_SECTION_KEY_BYTES },
+	[SMI_DESC_BUILD] = { SMI_DESC_BUILD_MIN_BYTES,
+			     SMI_DESC_ONCE_KEY_BYTES },
+	[SMI_DESC_CARVE] = { SMI_DESC_CARVE_MIN_BYTES,
+			     SMI_DESC_ONCE_KEY_BYTES },
+	[SMI_DESC_MAP] = { SMI_DESC_MAP_MIN_BYTES, SMI_DESC_MAP_KEY_BYTES },
+	[SMI_DESC_BOOT] = { SMI_DESC_BOOT_MIN_BYTES, SMI_DESC_ONCE_KEY_BYTES },
+	[SMI_DESC_VERB] = { SMI_DESC_VERB_MIN_BYTES, SMI_DESC_VERB_KEY_BYTES },
+	[SMI_DESC_LIMITS] = { SMI_DESC_LIMITS_MIN_BYTES,
+			      SMI_DESC_ONCE_KEY_BYTES },
+	[SMI_DESC_PORT] = { SMI_DESC_PORT_MIN_BYTES, SMI_DESC_PORT_KEY_BYTES },
 };
 
-/**
- * struct smi_desc_view - The descriptor's records, copied out of the window.
- * @recs: the chain, owned until smi_desc_view_put().
- * @len: bytes of chain.
- *
- * One copy answers every question asked of it: the descriptor is immutable
- * once its magic is there, so re-reading the window per record bought nothing
- * but bus traffic.
- */
-struct smi_desc_view {
-	const uint8_t *recs;
-	int len;
-};
-
-static int smi_desc_view_get(struct smi_transport *tp,
-			     struct smi_desc_view *out)
+static int smi_desc_read(struct smi_transport *tp, struct smi_desc *desc,
+			 uint8_t **recs, int *len)
 {
-	struct smi_desc desc = { 0 };
-	uint8_t *recs;
+	struct device *dev = smi_transport_dev(tp);
+	uint8_t *buf;
 	int ret;
 
-	out->recs = NULL;
-	out->len = 0;
-
-	ret = smi_transport_ro_read(tp, SMI_BOOT_V2_DESC_OFF, &desc,
-				    sizeof(desc));
+	*recs = NULL;
+	*len = 0;
+	ret = smi_transport_ro_read(tp, SMI_BOOT_V2_DESC_OFF, desc,
+				    sizeof(*desc));
 	if (ret)
 		return ret;
 
-	if (desc.rec_fmt != SMI_DESC_REC_FMT || desc.rec_off < sizeof(desc) ||
-	    desc.desc_len < desc.rec_off)
+	if (desc->rec_fmt != SMI_DESC_REC_FMT ||
+	    desc->rec_off < sizeof(*desc) || desc->desc_len <= desc->rec_off)
 		return -ENOENT;
 
-	out->len = desc.desc_len - desc.rec_off;
-	if (!out->len)
-		return -ENOENT;
-
-	recs = kzalloc(out->len, GFP_KERNEL);
-	if (!recs)
+	buf = devm_kzalloc(dev, desc->desc_len - desc->rec_off, GFP_KERNEL);
+	if (!buf)
 		return -ENOMEM;
-
-	ret = smi_transport_ro_read(tp, desc.rec_off, recs, out->len);
+	ret = smi_transport_ro_read(tp, desc->rec_off, buf,
+				    desc->desc_len - desc->rec_off);
 	if (ret) {
-		kfree(recs);
+		devm_kfree(dev, buf);
 		return ret;
 	}
 
-	out->recs = recs;
+	*recs = buf;
+	*len = desc->desc_len - desc->rec_off;
 	return 0;
 }
 
-static void smi_desc_view_put(struct smi_desc_view *v)
+int smi_boot_v2_index(struct device *dev, const uint8_t *recs, int len,
+		      struct smi_desc_chain *out)
 {
-	kfree(v->recs);
-	v->recs = NULL;
-}
+	const int n = smi_desc_count(recs, len);
+	uint32_t i;
 
-/**
- * smi_desc_next() - Copy the next record of @type out of the chain.
- * @v: The copied chain.
- * @at: Cursor; 0 starts at the first record and this leaves it past the one it
- *      took, so a caller walks every instance of a type.
- * @type: SmiDesc_*.
- * @body: Destination.
- * @cap: Bytes @body holds.
- *
- * Return: bytes copied, -ENOENT past the last such record, -EPROTO for a chain
- *         that does not end where it says it does.
- */
-static int smi_desc_next(const struct smi_desc_view *v, size_t *at,
-			 uint16_t type, void *body, size_t cap)
-{
-	struct smi_tlv_rec r;
-	int rem = v->len - (int)*at;
-	const uint16_t min_len = (type < ARRAY_SIZE(smi_desc_rule))
-					 ? smi_desc_rule[type].min_len
-					 : 0;
+	memset(out, 0, sizeof(*out));
+	if (n < 0)
+		return n;
+	out->refs =
+		n ? devm_kcalloc(dev, n, sizeof(*out->refs), GFP_KERNEL) : NULL;
+	if (n && !out->refs)
+		return -ENOMEM;
+	out->bytes = recs;
+	out->len = len;
+	smi_desc_refs(out);
+	for (i = 0; i < out->ref_cnt; i++) {
+		struct smi_desc_ref *r = &out->refs[i];
 
-	while (smi_tlv_next(v->recs, &rem, at, &r)) {
-		if (r.type != type)
-			continue;
-		if (!smi_tlv_take(&r, min_len, body, cap))
-			return -EPROTO;
-
-		return (int)min_t(size_t, cap, (size_t)r.len);
+		r->taken = (r->type < ARRAY_SIZE(smi_desc_rules)) &&
+			   smi_desc_rules[r->type].min_bytes &&
+			   smi_desc_takes(out, r, &smi_desc_rules[r->type]);
 	}
-
-	/* A tail that is not a whole record: the encoding says how long every
-	 * record is, so bytes left over are a chain this host cannot trust. */
-	return rem ? -EPROTO : -ENOENT;
+	return 0;
 }
 
-/* The one record of a type a card states once: a second one is two answers
- * to one question, and neither can be trusted. */
-static int smi_desc_one(const struct smi_desc_view *v, uint16_t type,
+static int smi_desc_one(const struct smi_desc_chain *c, uint16_t type,
 			void *body, size_t cap)
 {
-	size_t at = 0;
-	int ret = smi_desc_next(v, &at, type, body, cap);
+	uint32_t at = 0;
+	const struct smi_desc_ref *r = smi_desc_each(c, type, &at);
 
-	if ((ret > 0) && (type < ARRAY_SIZE(smi_desc_rule)) &&
-	    !smi_desc_rule[type].repeats) {
-		uint8_t again[sizeof(uint32_t)];
-
-		if (smi_desc_next(v, &at, type, again, sizeof(again)) !=
-		    -ENOENT)
-			return -EPROTO;
-	}
-	return ret;
+	if (!r)
+		return -ENOENT;
+	smi_desc_copy(body, cap, r->body, r->len);
+	return (int)min_t(size_t, cap, r->len);
 }
 
-void smi_boot_v2_verbs(struct device *dev, const uint8_t *recs, int len,
-		       struct smi_layout *out)
+static int smi_desc_row(const struct smi_desc_chain *c, uint16_t kind,
+			struct smi_desc_map *out)
 {
-	const struct smi_desc_view v = { .recs = recs, .len = len };
-	size_t at = 0;
-	int ret = -ENOENT;
+	const struct smi_desc_ref *r;
+	uint32_t at = 0;
+
+	while ((r = smi_desc_each(c, SMI_DESC_MAP, &at))) {
+		smi_desc_copy(out, sizeof(*out), r->body, r->len);
+		if (out->kind == kind)
+			return 0;
+	}
+	return -ENOENT;
+}
+
+static void *smi_desc_array(struct device *dev, const struct smi_desc_chain *c,
+			    uint16_t type, const char *what, size_t size,
+			    uint32_t *n)
+{
+	const uint32_t stated = smi_desc_stated(c, type);
+	uint32_t at = 0;
+
+	*n = 0;
+	while (smi_desc_each(c, type, &at))
+		(*n)++;
+	if (*n != stated)
+		SMI_DEV_WARN(
+			dev,
+			"descriptor: %u of %u %s records short or keyed twice: not read",
+			stated - *n, stated, what);
+	return *n ? devm_kcalloc(dev, *n, size, GFP_KERNEL) : NULL;
+}
+
+int smi_boot_v2_verbs(struct device *dev, const struct smi_desc_chain *chain,
+		      struct smi_layout *out)
+{
+	const struct smi_desc_ref *ref;
+	uint32_t at = 0;
+	uint32_t cnt;
 
 	out->verb_cnt = 0;
-	while ((out->verb_cnt < SMI_VERBS_MAX) &&
-	       ((ret = smi_desc_next(&v, &at, SmiDesc_Verb,
-				     &out->verbs[out->verb_cnt],
-				     sizeof(out->verbs[0]))) > 0))
-		out->verb_cnt++;
-	if ((out->verb_cnt < SMI_VERBS_MAX) && (ret != -ENOENT)) {
-		SMI_DEV_ERR(dev, "descriptor's verb records unreadable (%d)",
-			    ret);
-		out->verb_cnt = 0;
-	}
+	out->verbs = smi_desc_array(dev, chain, SMI_DESC_VERB, "verb",
+				    sizeof(*out->verbs), &cnt);
+	if (cnt && !out->verbs)
+		return -ENOMEM;
+	while ((out->verb_cnt < cnt) &&
+	       (ref = smi_desc_each(chain, SMI_DESC_VERB, &at))) {
+		struct smi_verb_entry *entry = &out->verbs[out->verb_cnt++];
 
-	if (smi_desc_one(&v, SmiDesc_Limits, &out->limits,
-			 sizeof(out->limits)) < 0)
-		memset(&out->limits, 0, sizeof(out->limits));
+		smi_desc_copy(&entry->rec, sizeof(entry->rec), ref->body,
+			      ref->len);
+		entry->ref = ref;
+	}
+	return 0;
 }
 
-/**
- * smi_boot_v2_region() - Where a region of @kind sits, if the card has one.
- * @inst: which one of a repeatable kind -- the cage number; else 0.
- *
- * Return: 0 with @out filled, -ENOENT when this card names no such region.
- */
-static int smi_boot_v2_region(const struct smi_desc_view *v, uint16_t kind,
-			      uint16_t inst, struct smi_span *out)
+int smi_boot_v2_ports(struct device *dev, const struct smi_desc_chain *c,
+		      struct smi_layout *out)
 {
-	struct smi_desc_region r = { 0 };
-	size_t at = 0;
-	int ret;
+	const struct smi_desc_ref *r;
+	uint32_t at = 0, fits = 0;
+	uint32_t cnt;
 
-	while ((ret = smi_desc_next(v, &at, SmiDesc_Region, &r, sizeof(r))) >
-	       0) {
-		if ((r.kind != kind) || (r.inst != inst))
-			continue;
-
-		out->start = r.off;
-		out->len = r.len;
-
-		return 0;
+	out->port_cnt = 0;
+	out->ports = smi_desc_array(dev, c, SMI_DESC_PORT, "port",
+				    sizeof(*out->ports), &cnt);
+	if (cnt && !out->ports)
+		return -ENOMEM;
+	while ((out->port_cnt < cnt) &&
+	       (r = smi_desc_each(c, SMI_DESC_PORT, &at))) {
+		smi_desc_copy(&out->ports[out->port_cnt++], sizeof(*out->ports),
+			      r->body, r->len);
+		fits += r->len <= SMI_PUB_FILE_MAX_BYTES;
 	}
-
-	/* The iterator's answer stands: -ENOENT is a card that named no region,
-	 * anything else a chain this host cannot trust. */
-	return ret ? ret : -EPROTO;
-}
-
-/* The log region and its geometry, both from the card. Where the records are is
- * one record and how wide they are is another, so neither is compiled here. */
-static int smi_boot_v2_log_geom(const struct smi_desc_view *v,
-				struct smi_span *region,
-				struct smi_desc_log *geom)
-{
-	int ret;
-
-	ret = smi_boot_v2_region(v, SmiDescRegion_Log, 0, region);
-	if (ret)
-		return ret;
-
-	ret = smi_desc_one(v, SmiDesc_Log, geom, sizeof(*geom));
-	if (ret < 0)
-		return ret;
-
-	return (geom->rec_bytes && geom->rec_cnt) ? 0 : -ENOENT;
+	out->ports_whole = fits == smi_desc_stated(c, SMI_DESC_PORT);
+	return 0;
 }
 
 static int smi_boot_v2_log_view(struct smi_transport *tp,
+				const struct smi_layout *layout,
 				struct smi_log_view *out)
 {
-	struct smi_span region = { 0 };
-	struct smi_desc_log geom = { 0 };
-	struct smi_desc_view v;
+	const struct smi_span *region =
+		smi_pub_find(&layout->pub, SMI_SECTION_LOG, 0);
+	struct smi_pub_log head = { 0 };
 	int ret;
 
-	ret = smi_desc_view_get(tp, &v);
+	if (!region)
+		return -ENOENT;
+	if (region->len < sizeof(head))
+		return -EPROTO;
+
+	ret = smi_transport_ro_read(tp, region->start, &head, sizeof(head));
+	if (ret)
+		return ret;
+	ret = smi_pub_log_ok(&head, region->len);
 	if (ret)
 		return ret;
 
-	ret = smi_boot_v2_log_geom(&v, &region, &geom);
-	smi_desc_view_put(&v);
-	if (ret)
-		return ret;
-
-	/* The head carries the write index and the records follow it, so the
-	 * region's own start is what both offsets are taken from. */
-	out->rec_bytes = geom.rec_bytes;
-	out->rec_cnt = geom.rec_cnt;
-	out->rec_base = region.start + sizeof(struct smi_log_head);
-	out->idx_off = region.start + offsetof(struct smi_log_head, write_idx);
-	/* Described in the region every host of this card maps, not in a lane. */
+	out->rec_bytes = head.arr.stride;
+	out->rec_cnt = head.arr.cnt;
+	out->rec_base = region->start + head.arr.prefix.hdr_len;
+	out->idx_off = region->start + offsetof(struct smi_pub_log, write_cnt);
+	out->head_off = region->start;
+	out->span = region->len;
+	out->counted = true;
 	out->in_ro = true;
-
 	return 0;
 }
 
-/**
- * smi_boot_v2_lane() - This host's own row of the carve map.
- *
- * A headless region carries no descriptor, so its geometry lives in the map and
- * nowhere else. Which row is this host's is not in the map either -- it is the
- * route this host arrived by, which is what the medium says.
- *
- * Return: 0 with @out filled, or -ENOENT when the card names no such row.
- */
-static int smi_boot_v2_lane(struct smi_transport *tp,
-			    const struct smi_desc_view *v,
-			    struct smi_desc_map *out)
+int smi_boot_v2_pub(struct device *dev, const struct smi_desc_chain *c,
+		    struct smi_pub_layout *out)
 {
-	const uint16_t want = (FW_IF_TYPE_RPMSG == smi_transport_type(tp))
-				      ? SmiDescCarve_LaneApu
-				      : SmiDescCarve_LaneHost;
-	struct smi_desc_map row = { 0 };
-	size_t at = 0;
-	int ret;
+	struct smi_desc_boot boot = { 0 };
+	struct smi_desc_map shared = { 0 };
+	const struct smi_desc_ref *rec;
+	struct smi_desc_section r;
+	uint32_t at = 0;
+	uint32_t cnt;
 
-	while ((ret = smi_desc_next(v, &at, SmiDesc_Map, &row, sizeof(row))) >
-	       0) {
-		if (row.kind != want)
-			continue;
+	memset(out, 0, sizeof(*out));
+	(void)smi_desc_one(c, SMI_DESC_BOOT, &boot, sizeof(boot));
+	out->boot = boot.boot;
+	out->boot_reason = boot.reason;
 
-		*out = row;
+	if (smi_desc_row(c, SMI_DESC_MAP_SHARED, &shared)) {
+		if (c->len)
+			SMI_DEV_WARN(
+				dev,
+				"descriptor states no shared region: published sections not read");
 		return 0;
 	}
 
-	/* The iterator's answer stands: -ENOENT is a card that named no row,
-	 * anything else a chain this host cannot trust. */
-	return ret ? ret : -EPROTO;
-}
-
-void smi_boot_v2_pub(struct device *dev, const uint8_t *recs, int len,
-		     struct smi_pub_layout *out)
-{
-	const struct smi_desc_view v = { .recs = recs, .len = len };
-	struct smi_desc_boot boot = { 0 };
-	struct smi_desc_region r = { 0 };
-	size_t at = 0;
-	int ret = -ENOENT;
-
-	memset(out, 0, sizeof(*out));
-	if ((smi_desc_one(&v, SmiDesc_Boot, &boot, sizeof(boot)) <= 0) ||
-	    !boot.boot) {
-		/* An empty chain was reported where it was read */
-		if (len)
+	out->region = smi_desc_array(dev, c, SMI_DESC_SECTION, "region",
+				     sizeof(*out->region), &cnt);
+	if (cnt && !out->region)
+		return -ENOMEM;
+	while ((out->region_cnt < cnt) &&
+	       (rec = smi_desc_each(c, SMI_DESC_SECTION, &at))) {
+		smi_desc_copy(&r, sizeof(r), rec->body, rec->len);
+		if ((r.len < sizeof(struct smi_pub_prefix)) ||
+		    !IS_ALIGNED(r.off + offsetof(struct smi_pub_prefix, seq),
+				sizeof(u32)) ||
+		    !smi_span_in(shared.len, r.off, r.len)) {
 			SMI_DEV_WARN(
 				dev,
-				"descriptor states no boot: published sections not read");
-		return;
-	}
-	out->boot = boot.boot;
-
-	/* Every published section below the tools' kinds: what each one is, is
-	 * its reader's to know. */
-	while ((ret = smi_desc_next(&v, &at, SmiDesc_Region, &r, sizeof(r))) >
-	       0) {
-		if ((SmiDescRegion_Log == r.kind) ||
-		    (r.kind >= SMI_DESC_TOOLS_TYPE))
+				"region 0x%x/%u of %u B at +%u is no aligned section of the %u B shared region: not read",
+				r.kind, r.inst, r.len, r.off, shared.len);
 			continue;
-		if (out->region_cnt == SMI_PUB_REGIONS_MAX) {
-			SMI_DEV_WARN(dev,
-				     "descriptor states more than %u regions",
-				     SMI_PUB_REGIONS_MAX);
-			break;
 		}
 		out->region[out->region_cnt++] = (struct smi_pub_region){
 			.kind = r.kind,
@@ -334,248 +264,259 @@ void smi_boot_v2_pub(struct device *dev, const uint8_t *recs, int len,
 			.span = { .start = r.off, .len = r.len },
 		};
 	}
+	return 0;
+}
+
+static bool smi_boot_v2_verb_ok(const struct smi_desc_verb *verb,
+				uint32_t usable, uint32_t align)
+{
+	return round_up(smi_verb_need(verb), (u64)align) <= usable;
+}
+
+static void smi_boot_v2_verbs_fit(struct device *dev, struct smi_layout *out,
+				  uint32_t usable)
+{
+	const uint32_t align = 1u << out->limits.slice_shift;
+	uint32_t idx, kept = 0;
+
+	for (idx = 0; idx < out->verb_cnt; idx++) {
+		const struct smi_verb_entry *entry = &out->verbs[idx];
+
+		if (!smi_boot_v2_verb_ok(&entry->rec, usable, align)) {
+			SMI_DEV_WARN(
+				dev,
+				"verb 0x%04x: needs %llu B, more than a %u B lane: not served",
+				entry->rec.opcode, smi_verb_need(&entry->rec),
+				usable);
+			continue;
+		}
+		out->verbs[kept++] = *entry;
+	}
+	out->verb_cnt = kept;
+}
+
+static int smi_boot_v2_take(struct device *dev, const struct smi_desc_chain *c,
+			    struct smi_layout *out)
+{
+	struct smi_desc_build build = { 0 };
+	int n = smi_desc_one(c, SMI_DESC_BUILD, &build, sizeof(build));
+	int ret;
+
+	out->build_valid = n >= (int)sizeof(build.ver);
+	if (out->build_valid)
+		out->build = build.ver;
+	if (n >= (int)sizeof(build))
+		strscpy(out->build_tag, build.tag, sizeof(out->build_tag));
+
+	ret = smi_desc_one(c, SMI_DESC_LIMITS, &out->limits,
+			   sizeof(out->limits));
+	if ((ret >= 0) && (out->limits.slice_shift >= 32))
+		ret = -EPROTO;
+	if (ret < 0) {
+		SMI_DEV_DBG(dev, "descriptor states no Limits this host reads");
+		return ret;
+	}
+
+	ret = smi_boot_v2_pub(dev, c, &out->pub);
+	if (!ret)
+		ret = smi_boot_v2_verbs(dev, c, out);
+	if (!ret)
+		ret = smi_boot_v2_ports(dev, c, out);
+	return ret;
+}
+
+static void smi_boot_v2_put(struct device *dev, struct smi_layout *l)
+{
+	if (l->desc.bytes)
+		devm_kfree(dev, l->desc.bytes);
+	if (l->desc.refs)
+		devm_kfree(dev, l->desc.refs);
+	if (l->pub.region)
+		devm_kfree(dev, l->pub.region);
+	if (l->verbs)
+		devm_kfree(dev, l->verbs);
+	if (l->ports)
+		devm_kfree(dev, l->ports);
+	memset(l, 0, sizeof(*l));
+}
+
+static int smi_boot_v2_lane(struct smi_transport *tp,
+			    const struct smi_desc_chain *c,
+			    struct smi_layout *out,
+			    struct gcq_partition_layout *out_gcq_layout)
+{
+	struct device *dev = smi_transport_dev(tp);
+	const uint16_t want = (FW_IF_TYPE_RPMSG == smi_transport_type(tp))
+				      ? SMI_DESC_MAP_LANE_APU
+				      : SMI_DESC_MAP_LANE_HOST;
+	struct smi_desc_carve carve = { 0 };
+	struct smi_desc_map row = { 0 };
+	uint32_t room, usable;
+	bool mapped_lane;
+	uint64_t pa = 0;
+
+	if (smi_desc_row(c, want, &row)) {
+		SMI_DEV_DBG(
+			dev,
+			"no map row for this host: the card named no region it serves");
+		return -ENOENT;
+	}
+
+	mapped_lane = smi_transport_region_pa(tp, &pa);
+	if (mapped_lane &&
+	    (smi_desc_one(c, SMI_DESC_CARVE, &carve, sizeof(carve)) > 0) &&
+	    ((carve.base_pa + row.off) != pa)) {
+		SMI_DEV_DBG(
+			dev,
+			"the card puts this region at 0x%llx, this host mapped 0x%llx",
+			(unsigned long long)(carve.base_pa + row.off),
+			(unsigned long long)pa);
+		return -EPROTO;
+	}
+
+	out->lane_off = mapped_lane ? 0u : row.off;
+	room = min(row.len, smi_lane_room(tp->payload_len, out->lane_off));
+	if ((row.lane.data_off > room) ||
+	    !smi_span_in(room, row.lane.ring_off, row.lane.ring_len)) {
+		SMI_DEV_DBG(
+			dev,
+			"map row puts a %u B ring at +%u and data at +%u of a %u B lane",
+			row.lane.ring_len, row.lane.ring_off, row.lane.data_off,
+			room);
+		return -EPROTO;
+	}
+	usable = min(row.lane.data_len, room - row.lane.data_off);
+
+	SMI_DEV_VDBG(dev, "Ring Buffer  : Offset 0x%x, Length 0x%x",
+		     row.lane.ring_off, row.lane.ring_len);
+	SMI_DEV_VDBG(dev, "Data Buffer  : Offset 0x%x, Length 0x%x",
+		     row.lane.data_off, usable);
+
+	out->data.start = row.lane.data_off;
+	out->data.len = usable;
+	smi_boot_v2_verbs_fit(dev, out, usable);
+
+	out_gcq_layout->ring_off = row.lane.ring_off;
+	out_gcq_layout->ring_len = row.lane.ring_len;
+	out_gcq_layout->sq_slot_bytes = row.lane.sq_slot_bytes;
+	out_gcq_layout->cq_slot_bytes = row.lane.cq_slot_bytes;
+	return 0;
 }
 
 static int smi_boot_v2_probe(struct smi_transport *tp, struct smi_layout *out,
 			     struct gcq_partition_layout *out_gcq_layout)
 {
 	struct device *dev = smi_transport_dev(tp);
-	struct smi_desc lane = { 0 };
-	struct smi_desc ro = { 0 };
-	struct smi_desc_view v = { 0 };
-	uint64_t pa = 0;
-	int ret;
+	struct smi_desc desc = { 0 };
+	uint8_t *recs;
+	int ret, len;
 
-	/* Two reads for two regions: this lane's prefix says where its ring and
-	 * data are, the read-only region's head what the card serves and where
-	 * its records are. One base answers both, read twice. */
-	ret = smi_transport_window_read(tp, SMI_BOOT_V2_DESC_OFF, &lane,
-					sizeof(lane));
-	if (ret)
-		return ret;
-
-	ret = smi_transport_ro_read(tp, SMI_BOOT_V2_DESC_OFF, &ro, sizeof(ro));
-	if (ret)
-		return ret;
-
-	/* An encoding this build cannot walk leaves the view empty, and every
-	 * record then reads as one the card does not state. A read that failed
-	 * or an allocation that did is a different answer and is not swallowed. */
-	ret = smi_desc_view_get(tp, &v);
-	if (ret && (ret != -ENOENT))
-		return ret;
-
-	/* A lane whose host mapped no such region, or a card that wrote none:
-	 * this lane's head is then all there is, and it still states the
-	 * generations. Only the records go missing, and the recovery path does
-	 * not need them. */
-	if (ro.magic != SMI_MAGIC_SMID) {
-		SMI_DEV_WARN(
+	ret = smi_desc_read(tp, &desc, &recs, &len);
+	if (ret == -ENOENT)
+		SMI_DEV_DBG(
 			dev,
-			"no read-only region for this lane: log and published block unavailable");
-		ro = lane;
-	}
+			"descriptor encoding %u, records at 0x%x of 0x%x: unreadable",
+			desc.rec_fmt, desc.rec_off, desc.desc_len);
+	if (ret)
+		return ret;
 
 	SMI_DEV_VDBG(dev, "SMID records %u at 0x%x of 0x%x, generations 0x%x",
-		     ro.rec_fmt, ro.rec_off, ro.desc_len, ro.gens);
-	SMI_DEV_VDBG(dev, "Ring Buffer  : Offset 0x%x, Length 0x%x",
-		     lane.lane.ring_off, lane.lane.ring_len);
-	SMI_DEV_VDBG(dev, "Data Buffer  : Offset 0x%x, Length 0x%x",
-		     lane.lane.data_off, lane.lane.data_len);
+		     desc.rec_fmt, desc.rec_off, desc.desc_len, desc.gens);
+	out->gens = desc.gens;
 
-	/* The magic says the descriptor is whole -- written last, after the
-	 * body it promises -- not that the card is serving: the window is laid
-	 * out in firmware's boot and the task that answers frames starts
-	 * later, which smi_boot_v2_serving() asks. */
-	out->gens = ro.gens;
-
-	/* A prefix that names no lane is a card whose regions are headless: its
-	 * geometry is in the map, read by the route this host came in by. A
-	 * card that still writes a lane block at its own base is answered from
-	 * that block, which is what lets one driver serve both. */
-	if ((0u == lane.lane.data_len) && (0u == lane.lane.ring_len)) {
-		struct smi_desc_map row = { 0 };
-		struct smi_desc_carve carve = { 0 };
-		bool mapped_lane = false;
-
-		if (smi_boot_v2_lane(tp, &v, &row)) {
-			SMI_DEV_ERR(
-				dev,
-				"no map row for this host: the card named no region it serves");
-			ret = -ENOENT;
-			goto out;
-		}
-
-		/* A host that mapped its region by its own means -- a
-		 * device-tree reservation -- can compare, and a mismatch is
-		 * firmware and that tree having shipped on different media. */
-		mapped_lane = smi_transport_region_pa(tp, &pa);
-
-		if (mapped_lane &&
-		    (smi_desc_one(&v, SmiDesc_Carve, &carve, sizeof(carve)) >
-		     0) &&
-		    ((carve.base_pa + row.off) != pa)) {
-			SMI_DEV_ERR(
-				dev,
-				"the card puts this region at 0x%llx, this host mapped 0x%llx",
-				(unsigned long long)(carve.base_pa + row.off),
-				(unsigned long long)pa);
-			ret = -EPROTO;
-			goto out;
-		}
-
-		lane.lane = row.lane;
-
-		/* The row states two things and they are consumed differently:
-		 * how the lane is shaped is what goes on the wire, and where it
-		 * sits is how this host reaches those bytes. Keeping the shape
-		 * lane-relative is what lets both sides mean one offset. */
-		out->lane_off = mapped_lane ? 0u : row.off;
-	}
-
-	out->data.start = lane.lane.data_off;
-	out->data.len = lane.lane.data_len;
-
-	out_gcq_layout->ring_off = lane.lane.ring_off;
-	out_gcq_layout->ring_len = lane.lane.ring_len;
-	out_gcq_layout->sq_slot = lane.lane.sq_slot;
-	out_gcq_layout->cq_slot = lane.lane.cq_slot;
-
-	if (ro.rec_fmt != SMI_DESC_REC_FMT) {
-		/* An encoding this build cannot walk. Membership, not order:
-		 * a newer number is one this build was never taught. The fixed
-		 * block still stands, so the ring, the data region and a
-		 * reflash stay reachable. */
-		SMI_DEV_WARN(
+	ret = smi_boot_v2_index(dev, recs, len, &out->desc);
+	if (ret == -EPROTO)
+		SMI_DEV_DBG(
 			dev,
-			"descriptor encoding %u unknown: log and published sections unavailable",
-			ro.rec_fmt);
-
-		ret = 0;
-		goto out;
+			"descriptor's records run past its end: unreadable");
+	if (ret) {
+		devm_kfree(dev, recs);
+		return ret;
 	}
-
-	smi_boot_v2_pub(dev, v.recs, v.len, &out->pub);
-
-	{
-		/* The record grew a name at its end; a card that states only
-		 * the eight-byte answer is read as far as it goes. */
-		struct smi_desc_build build = { 0 };
-		int n = smi_desc_one(&v, SmiDesc_Build, &build, sizeof(build));
-
-		out->build_valid = n >= (int)sizeof(build.id);
-		if (out->build_valid)
-			out->build = build.id;
-		if (n >= (int)sizeof(build))
-			strscpy(out->build_tag, build.tag,
-				sizeof(out->build_tag));
-	}
-
-	smi_boot_v2_verbs(dev, v.recs, v.len, out);
-
-	ret = 0;
-out:
-	smi_desc_view_put(&v);
+	ret = smi_boot_v2_take(dev, &out->desc, out);
+	if (!ret)
+		ret = smi_boot_v2_lane(tp, &out->desc, out, out_gcq_layout);
+	if (ret)
+		smi_boot_v2_put(dev, out);
 	return ret;
 }
 
-/* A Status tick off zero is the frame-serving task saying it exists; a card
- * with no Status this host reads cannot be asked, and is taken at its word. */
 static bool smi_boot_v2_serving(struct smi_transport *tp,
 				const struct smi_layout *l)
 {
-	struct smi_pub_status_head st;
+	struct smi_pub_card st;
 	int ret;
 
-	const struct smi_span *status =
-		l ? smi_pub_find(&l->pub, SmiDescRegion_Status, 0) : NULL;
-
-	if (!l || !l->pub.boot || !status || !status->len)
+	if (!l)
 		return true;
 
-	ret = smi_pub_status_head(tp, &l->pub, &st);
-	if ((ret == -ENODATA) || (ret == -ESTALE))
-		return false; /* not written yet this boot, or written by another */
+	ret = smi_pub_card_head(tp, &l->pub, &st, SMI_PUB_CARD_POLL_BYTES);
+	if (ret == -ENODATA)
+		return false;
 
 	return ret || (0 != st.tick);
 }
 
-/* What a tool reads of the descriptor. The carve, the map and the log are this
- * transport's own, so a record type not named here stays in the kernel. */
-static bool smi_desc_for_tools(uint16_t type)
+static size_t smi_boot_v2_user_copy(const struct smi_transport *tp,
+				    uint8_t *out)
 {
-	switch (type) {
-	case SmiDesc_Region:
-	case SmiDesc_Build:
-	case SmiDesc_Boot:
-	case SmiDesc_Verb:
-	case SmiDesc_Limits:
-	case SmiDesc_Counter:
-		return true;
-	default:
-		return type >= SMI_DESC_TOOLS_TYPE;
-	}
-}
+	size_t len = 0;
+	uint32_t idx;
 
-int smi_boot_v2_tool_copy(const uint8_t *recs, int len, uint8_t *out)
-{
-	struct smi_tlv_rec r;
-	size_t at = 0;
-	int rem = len, n = 0;
+	for (idx = 0; idx < tp->layout.verb_cnt; idx++) {
+		const struct smi_verb_entry *entry = &tp->layout.verbs[idx];
+		const size_t whole =
+			sizeof(struct smi_tlv_hdr) + entry->ref->len;
 
-	/* Each kept record whole, prefix and body, as the card wrote it. */
-	while (smi_tlv_next(recs, &rem, &at, &r)) {
-		const size_t whole = sizeof(struct smi_tlv_hdr) + r.len;
-
-		if (!smi_desc_for_tools(r.type))
+		if (!smi_verb_for_user(&entry->rec))
 			continue;
-		memcpy(out + n, r.body - sizeof(struct smi_tlv_hdr), whole);
-		n += whole;
+		memcpy(out + len, entry->ref->body - sizeof(struct smi_tlv_hdr),
+		       whole);
+		len += whole;
 	}
-
-	return rem ? -EPROTO : n;
+	return len;
 }
 
-static int smi_boot_v2_records(struct smi_transport *tp, uint8_t **out,
-			       size_t *len)
+static int smi_boot_v2_user_verbs(struct smi_transport *tp, uint8_t **out,
+				  size_t *len)
 {
-	struct smi_desc_view v;
-	uint8_t *buf;
-	int ret;
+	uint8_t *buf = kmalloc(tp->layout.desc.len, GFP_KERNEL);
 
-	ret = smi_desc_view_get(tp, &v);
-	if (ret == -ENOENT) {
-		*len = 0;
-		*out = kmalloc(0, GFP_KERNEL);
-		return 0;
-	}
-	if (ret)
-		return ret;
-
-	buf = kmalloc(v.len, GFP_KERNEL);
-	if (!buf) {
-		smi_desc_view_put(&v);
+	if (!buf)
 		return -ENOMEM;
-	}
-
-	ret = smi_boot_v2_tool_copy(v.recs, v.len, buf);
-	smi_desc_view_put(&v);
-	if (ret < 0) {
-		kfree(buf);
-		return ret;
-	}
-
-	*len = ret;
+	*len = smi_boot_v2_user_copy(tp, buf);
 	*out = buf;
 	return 0;
+}
+
+static int smi_boot_v2_rpmsg_attach(struct smi_transport *tp)
+{
+	struct gcq_partition_layout gcq_layout = { 0 };
+	struct smi_log_view log_view = { 0 };
+	struct smi_layout layout = { 0 };
+	int ret;
+
+	if (!READ_ONCE(tp->ro_base)) {
+		TP_ERR(tp,
+		       "no shared region mapped: the descriptor is unreadable");
+		return -ENODEV;
+	}
+	ret = smi_boot_probe(tp, &smi_boot_dialect_v2, &layout, &gcq_layout,
+			     &log_view);
+	if (ret)
+		return ret;
+	smi_transport_take_layout(tp, &layout);
+	return smi_transport_take_log_view(tp, &log_view);
 }
 
 const struct smi_boot_dialect smi_boot_dialect_v2 = {
 	.magic = SMI_MAGIC_SMID,
 	.shared_magic = true,
 	.name = "SMID",
+	.rpmsg_name = SMI_RPMSG_EPT_NAME_SMID,
+	.rpmsg_attach = smi_boot_v2_rpmsg_attach,
 	.probe = smi_boot_v2_probe,
 	.serving = smi_boot_v2_serving,
 	.log_view = smi_boot_v2_log_view,
-	.records = smi_boot_v2_records,
+	.user_verbs = smi_boot_v2_user_verbs,
 };

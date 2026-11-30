@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -13,14 +11,12 @@
 #include "regmap.h"
 #include "transport/transport.h"
 
-/* Which side drives a register; the list's last column. */
 enum mango_mgmt_reg_side {
 	MGMT_REG_SIDE_ANY,
 	MGMT_REG_SIDE_HOST,
 	MGMT_REG_SIDE_SOC,
 };
 
-/* Register placement inside its IP block, the same on every card. */
 #define MGMT_X_REG_ROW(name, blk, off, side)                                   \
 	[MGMT_REG_##name] = { MGMT_BLK_##blk, (off), MGMT_REG_SIDE_##side },
 
@@ -31,7 +27,6 @@ static const struct {
 } reg_layout[MGMT_REG_NUM] = { MANGO_MGMT_REG_LIST(MGMT_X_REG_ROW) };
 #undef MGMT_X_REG_ROW
 
-/* Block bases per card, from the hardware contract. */
 #define BLK(card, block)                                                       \
 	{                                                                      \
 		.idx = MANGO_HW_##card##_IDX,                                  \
@@ -39,19 +34,20 @@ static const struct {
 		.len = MANGO_HW_##card##_##block##_LEN                         \
 	}
 
-/* MPIPE and the SMI command plane share one function; the identification
- * block says whether the card wires MPIPE at all. */
 const struct mango_mgmt_regmap mango_mgmt_regmap_pcie_v2 = {
 	.blk = {
 		[MGMT_BLK_V2_SYSMAN] = BLK(MGMT_V2, SYSMAN),
 		[MGMT_BLK_MPIPE] = BLK(MGMT_V2, MPIPE),
 		[MGMT_BLK_GCQ] = BLK(MGMT_V2, GCQ),
 		[MGMT_BLK_GCQ_PAYLOAD] = BLK(MGMT_V2, GCQ_PAYLOAD),
+		[MGMT_BLK_DCMAC] = BLK(MGMT_V2, DCMAC),
+		[MGMT_BLK_SYSMAN_DED0] = BLK(MGMT_V2, SYSMAN_DED0),
+		[MGMT_BLK_SYSMAN_DED1] = BLK(MGMT_V2, SYSMAN_DED1),
+		[MGMT_BLK_PFCH_TAG0] = BLK(MGMT_V2, PFCH_TAG0),
+		[MGMT_BLK_PFCH_TAG1] = BLK(MGMT_V2, PFCH_TAG1),
 	},
 };
 
-/* The SoC side carries the identification block and MPIPE, at the host
- * offsets; its SMI rides a device of its own. */
 const struct mango_mgmt_regmap mango_mgmt_regmap_mmio_v2 = {
 	.blk = {
 		[MGMT_BLK_V2_SYSMAN] = { .idx = MANGO_HW_MMIO_IDX,
@@ -93,8 +89,6 @@ mango_mgmt_regmap_region_mask(const struct mango_mgmt_regmap *regmap)
 	return mask;
 }
 
-/* The MPIPE bank this side drives; the other bank may lie outside its
- * block (the host maps only its own bank). */
 static bool mango_mgmt_regmap_reg_used(struct mango_mgmt_dev *mgmt,
 				       enum mango_mgmt_reg reg)
 {
@@ -131,7 +125,6 @@ int mango_mgmt_regmap_validate(struct mango_mgmt_dev *mgmt)
 		}
 	}
 
-	/* Every register this side reads sits inside its block. */
 	for (i = 0; i < MGMT_REG_NUM; i++) {
 		const struct mango_mgmt_block_cfg *blk =
 			&regmap->blk[reg_layout[i].blk];
@@ -150,7 +143,6 @@ int mango_mgmt_regmap_validate(struct mango_mgmt_dev *mgmt)
 	return 0;
 }
 
-/* Block base + IP-local offset, bounds-checked against the mapped region. */
 static void __iomem *mango_mgmt_regmap_addr(struct mango_mgmt_dev *mgmt,
 					    enum mango_mgmt_reg reg,
 					    u64 extra_off)
@@ -233,8 +225,6 @@ int mango_mgmt_regmap_mpipe_phys(struct mango_mgmt_dev *mgmt, phys_addr_t *phys,
 	if (!blk || mgmt->transport->region_get(mgmt, blk->idx, &region))
 		return -ENODEV;
 
-	/* Pages are the mmap unit: a block that is not whole pages would hand
-	 * userspace the neighbouring windows too. */
 	if (offset_in_page(blk->off) || blk->len != PAGE_ALIGN(blk->len)) {
 		dev_warn(
 			mgmt->dev,

@@ -1,18 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * MangoBoost Management Module — chardev defaults
- *
- * The /dev/mango-mgmt%d cdev has two file_operations paths in its
- * lifetime:
- *   1. Initial fops (cdev.c): installed at probe.  Provides open
- *      + mmap of the MPIPE register window.  Used unconditionally
- *      on the SoC and on the Host before term_client_init runs.
- *   2. sty_fops (term/socket_tty.c, Host only): overlays the cdev
- *      with a TCP-backed terminal that also exposes mmap.  Both
- *      paths share mango_mgmt_cdev_mmap_common().
- * Both resolve the management device through struct mango_mgmt_cdev
- * under SRCU; the node outlives the device it fronts.
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -50,4 +37,4 @@ int mango_mgmt_cdev_mmap_common(struct mango_mgmt_dev *mgmt,
 
 extern const struct file_operations mango_mgmt_cdev_fops;
 
-#endif /* _MANGO_MGMT_CDEV_H_ */
+#endif

@@ -1,21 +1,13 @@
-/**
+/*
  * Copyright (c) 2023 - 2025 Advanced Micro Devices, Inc. All rights reserved.
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
  * SPDX-License-Identifier: MIT
- *
- * This file contains the FW IF GCQ abstraction.
- *
- * @file fw_if_gcq_linux.c
- *
  */
-
-/*****************************************************************************/
-/* Includes                                                                  */
-/*****************************************************************************/
 
 #ifdef __KERNEL__
 #include <asm/io.h>
 #include <linux/delay.h>
+#include <linux/mutex.h>
 #else
 #include <unistd.h>
 #include <string.h>
@@ -25,10 +17,6 @@
 #include "fw_if_gcq.h"
 #include "gcq.h"
 #include "profile_fal.h"
-
-/*****************************************************************************/
-/* Defines                                                                   */
-/*****************************************************************************/
 
 #define FW_IF_GCQ_NAME "FW_IF_GCQ"
 
@@ -49,25 +37,28 @@
 	((FW_IF_GCQ_STATE_OPENED != (f)->xState) &&                            \
 	 (FW_IF_GCQ_STATE_ATTACHED != (f)->xState))
 
-#define GCQ_ATTACH_MAX_ATTEMPTS (30) /* Roughly 30 seconds */
+#define GCQ_ATTACH_MAX_ATTEMPTS (30)
 #define GCQ_ATTACH_RETRY_TIMEOUT_MS (1000)
 
 #ifdef __KERNEL__
 #define iOSAL_Task_SleepMs(c) msleep(c)
+static DEFINE_MUTEX(xGCQTableLock);
+#define vOSAL_TableLock() mutex_lock(&xGCQTableLock)
+#define vOSAL_TableUnlock() mutex_unlock(&xGCQTableLock)
+#define iOSAL_Stopped(p) ((p) && READ_ONCE(*(p)))
 #else
 #define iOSAL_Task_SleepMs(c)                                                  \
 	do {                                                                   \
 	} while (0)
+#define vOSAL_TableLock()                                                      \
+	do {                                                                   \
+	} while (0)
+#define vOSAL_TableUnlock()                                                    \
+	do {                                                                   \
+	} while (0)
+#define iOSAL_Stopped(p) ((p) && *(p))
 #endif
 
-/*****************************************************************************/
-/* Enums                                                                     */
-/*****************************************************************************/
-
-/**
- * @struct  FW_IF_GCQ_STATE
- * @brief   The internal GCQ IF state
- */
 typedef enum FW_IF_GCQ_STATE {
 	FW_IF_GCQ_STATE_CLOSED = 0,
 	FW_IF_GCQ_STATE_INIT,
@@ -78,15 +69,6 @@ typedef enum FW_IF_GCQ_STATE {
 
 } FW_IF_GCQ_STATE;
 
-/*****************************************************************************/
-/* Structs                                                                   */
-/*****************************************************************************/
-
-/**
- * @struct  FW_IF_GCQ_PROFILE_TYPE
- * @brief   The definition of a profile, used to store internal
- *          state & ptr to driver instance
- */
 typedef struct FW_IF_GCQ_PROFILE_TYPE {
 	uint32_t ulIOHandle;
 	FW_IF_GCQ_STATE xState;
@@ -94,36 +76,16 @@ typedef struct FW_IF_GCQ_PROFILE_TYPE {
 
 } FW_IF_GCQ_PROFILE_TYPE;
 
-/*****************************************************************************/
-/* Local Variables                                                           */
-/*****************************************************************************/
-
 static FW_IF_GCQ_INIT_CFG xLocalCfg = { 0 };
 
 static GCQ_IO_ACCESS_TYPE xGCQIOAccess = { 0 };
 
 static int iInitialised = FW_IF_FALSE;
 
-static FW_IF_GCQ_PROFILE_TYPE xGCQProfile[GCQ_MAX_INSTANCES] = {
-	{ 0 }
-}; /**< Uses the same compile time value as the GCQ driver  */
+static FW_IF_GCQ_PROFILE_TYPE xGCQProfile[GCQ_MAX_INSTANCES] = { { 0 } };
 
 static uint32_t ulProfilesAllocated = 0;
 
-/*****************************************************************************/
-/* Local Functions                                                           */
-/*****************************************************************************/
-
-/**
- *
- * @brief   Handle memory & register writes in Linux Host/Kernel
- *
- * @param   ullDestAddr is the destination address
- * @param   ulValue is the 32-bit value to write
- *
- * @return  N/A
- *
- */
 static inline void prvvWriteMemReg32(uint64_t ullDestAddr, uint32_t ulValue)
 {
 #ifdef __KERNEL__
@@ -133,15 +95,6 @@ static inline void prvvWriteMemReg32(uint64_t ullDestAddr, uint32_t ulValue)
 #endif
 }
 
-/**
- *
- * @brief   Handle memory & register reads in Linux Host/Kernel
- *
- * @param   ullSrcAddr is the source address
- *
- * @return  the 32-bit value read
- *
- */
 static inline uint32_t prvulReadMemReg32(uint64_t ullSrcAddr)
 {
 #ifdef __KERNEL__
@@ -152,15 +105,6 @@ static inline uint32_t prvulReadMemReg32(uint64_t ullSrcAddr)
 #endif
 }
 
-/**
- *
- * @brief   Map interface error return code
- *
- * @param   error is the return code returned by the gcq driver
- *
- * @return  the mapped interface return code
- *
- */
 static FW_IF_GCQ_ERRORS_TYPE prvxMapIFDriverReturnCode(GCQ_ERRORS_TYPE xError)
 {
 	FW_IF_GCQ_ERRORS_TYPE xMappedErr = MAX_FW_IF_GCQ_ERROR;
@@ -200,7 +144,7 @@ static FW_IF_GCQ_ERRORS_TYPE prvxMapIFDriverReturnCode(GCQ_ERRORS_TYPE xError)
 		xMappedErr = FW_IF_GCQ_ERRORS_DRIVER_CONSUMER_NO_DATA_RECEIVED;
 		break;
 	case GCQ_ERRORS_PRODUCER_NO_FREE_SLOTS:
-		xMappedErr = FW_IF_GCQ_ERRORS_DRIVER_PRODUCER_NO_FREE_SLOTS;
+		xMappedErr = FW_IF_GCQ_ERRORS_NO_ROOM;
 		break;
 	case MAX_GCQ_ERRORS_TYPE:
 	default:
@@ -211,15 +155,6 @@ static FW_IF_GCQ_ERRORS_TYPE prvxMapIFDriverReturnCode(GCQ_ERRORS_TYPE xError)
 	return (xMappedErr);
 }
 
-/**
- *
- * @brief   Map interrupt mode
- *
- * @param   xInterruptMode is the interface interrupt mode
- *
- * @return  the mapped gcq driver interrupt mode
- *
- */
 static GCQ_INTERRUPT_MODE_TYPE
 prvxMapInterruptMode(FW_IF_GCQ_INTERRUPT_MODE_TYPE xInterruptMode)
 {
@@ -244,15 +179,6 @@ prvxMapInterruptMode(FW_IF_GCQ_INTERRUPT_MODE_TYPE xInterruptMode)
 	return (xMappedMode);
 }
 
-/**
- *
- * @brief   Map consumer/producer mode
- *
- * @param   xMode is the interface mode (producer/consumer)
- *
- * @return  the mapped gcq driver interface mode
- *
- */
 static GCQ_MODE_TYPE prvxMapMode(FW_IF_GCQ_MODE_TYPE xMode)
 {
 	GCQ_MODE_TYPE xMappedMode = MAX_GCQ_MODE_TYPE;
@@ -273,15 +199,6 @@ static GCQ_MODE_TYPE prvxMapMode(FW_IF_GCQ_MODE_TYPE xMode)
 	return (xMappedMode);
 }
 
-/**
- *
- * @brief   Attempt to find an unused GCQ profile
- *
- * @param   ppxGCQProfile is a variable to store the free GCQ profile
- *
- * @return  FW_IF_GCQ_ERRORS_NONE if profile found, error otherwise
- *
- */
 static uint32_t prvFindNextFreeProfile(FW_IF_GCQ_PROFILE_TYPE **ppxGCQProfile)
 {
 	FW_IF_GCQ_ERRORS_TYPE xRet = FW_IF_GCQ_ERRORS_NO_FREE_PROFILES;
@@ -311,9 +228,6 @@ static uint32_t prvFindNextFreeProfile(FW_IF_GCQ_PROFILE_TYPE **ppxGCQProfile)
 	return xRet;
 }
 
-/**
- * @brief   Local implementation of FW_IF_open
- */
 static uint32_t prvGCQOpen(void *pvFWIf)
 {
 	FW_IF_CFG *pxThisIf = (FW_IF_CFG *)pvFWIf;
@@ -331,105 +245,97 @@ static uint32_t prvGCQOpen(void *pvFWIf)
 	}
 
 	{
-		FW_IF_GCQ_ERRORS_TYPE xRet = FW_IF_GCQ_ERRORS_NONE;
 		GCQ_INTERRUPT_MODE_TYPE xIntMode = MAX_GCQ_INTERRUPT_MODE;
 		GCQ_MODE_TYPE xMode = MAX_GCQ_MODE_TYPE;
 		GCQ_FLAGS_TYPE xFlags = 0;
 		FW_IF_GCQ_CFG *pxCfg = (FW_IF_GCQ_CFG *)pxThisIf->cfg;
-		FW_IF_GCQ_PROFILE_TYPE *pxGCQProfile = NULL;
+		FW_IF_GCQ_PROFILE_TYPE *pxProfile = NULL;
+		GCQ_ERRORS_TYPE xStatus = MAX_GCQ_ERRORS_TYPE;
+		int iStopped = 0;
 
-		if (FW_IF_GCQ_ERRORS_NONE !=
-		    prvFindNextFreeProfile(&pxGCQProfile)) {
-			return FW_IF_GCQ_ERRORS_NO_FREE_PROFILES;
-		}
-		if (CHECK_NULL(pxGCQProfile)) {
-			return FW_IF_GCQ_ERRORS_INVALID_PROFILE;
-		}
-
-		pxGCQProfile->ulIOHandle = 0;
-		pxGCQProfile->xState = FW_IF_GCQ_STATE_INIT;
-		pxGCQProfile->pxGCQInstance = NULL;
-		pxCfg->pvProfile = pxGCQProfile;
-		ulProfilesAllocated++;
-
-		/* in user space build we use in memory pointers */
 #ifndef __KERNEL__
 		xFlags = GCQ_FLAGS_TYPE_IN_MEM_PTR_ENABLE;
 #endif
 		xIntMode = prvxMapInterruptMode(pxCfg->xInterruptMode);
 		xMode = prvxMapMode(pxCfg->xMode);
 
-		/* Initially only interrupt polling mode supported */
-		if (xIntMode == GCQ_INTERRUPT_MODE_POLLING) {
-			FW_IF_GCQ_PROFILE_TYPE *pxProfile =
-				(FW_IF_GCQ_PROFILE_TYPE *)pxCfg->pvProfile;
-			GCQ_ERRORS_TYPE xStatus = MAX_GCQ_ERRORS_TYPE;
-			pxProfile->pxGCQInstance = NULL;
-
-			xStatus = xGCQInit(
-				&pxProfile->pxGCQInstance, xLocalCfg.pvIOAccess,
-				xMode, xIntMode, xFlags, pxCfg->ullBaseAddress,
-				pxCfg->ullRingAddress, pxCfg->ulRingLength,
-				pxCfg->ulSubmissionQueueSlotSize,
-				pxCfg->ulCompletionQueueSlotSize);
-
-			/* Update state & attach if in consumer mode */
-			if (GCQ_ERRORS_NONE == xStatus) {
-				pxProfile->xState = FW_IF_GCQ_STATE_OPENED;
-				PLL_DBG(FW_IF_GCQ_NAME,
-					"FW_IF_GCQ_open (%s)\r\n",
-					(FW_IF_GCQ_MODE_PRODUCER ==
-					 pxCfg->xMode)
-						? ("Producer")
-						: ("Consumer"));
-
-				if (FW_IF_GCQ_MODE_CONSUMER == pxCfg->xMode) {
-					/*
-                     * Sometimes (very rarely) the consumer is not yet ready when we reach this point.
-                     * This can happen if a hot reset was performed and not enough time was given
-                     * on the host before attempting to perform GCQ setup. To mitigate this
-                     * we need a retry mechanism here.
-                     */
-					int iAttempts = 0;
-
-					while (1) {
-						xStatus = xGCQAttachConsumer(
-							pxProfile->pxGCQInstance);
-						iAttempts++;
-
-						if ((GCQ_ATTACH_MAX_ATTEMPTS <=
-						     iAttempts) ||
-						    (GCQ_ERRORS_NONE ==
-						     xStatus)) {
-							break;
-						}
-
-						iOSAL_Task_SleepMs(
-							GCQ_ATTACH_RETRY_TIMEOUT_MS);
-					}
-
-					if (GCQ_ERRORS_NONE == xStatus) {
-						pxProfile->xState =
-							FW_IF_GCQ_STATE_ATTACHED;
-						PLL_DBG(FW_IF_GCQ_NAME,
-							"Attached ok!\r\n");
-					}
-				}
-			}
-
-			/* Map return code */
-			xRet = prvxMapIFDriverReturnCode(xStatus);
-		} else {
-			xRet = FW_IF_GCQ_ERRORS_NOT_SUPPORTED;
+		if (xIntMode != GCQ_INTERRUPT_MODE_POLLING) {
+			return FW_IF_GCQ_ERRORS_NOT_SUPPORTED;
 		}
 
-		return xRet;
+		vOSAL_TableLock();
+		if ((FW_IF_GCQ_ERRORS_NONE !=
+		     prvFindNextFreeProfile(&pxProfile)) ||
+		    CHECK_NULL(pxProfile)) {
+			vOSAL_TableUnlock();
+			return FW_IF_GCQ_ERRORS_NO_FREE_PROFILES;
+		}
+		pxProfile->ulIOHandle = 0;
+		pxProfile->xState = FW_IF_GCQ_STATE_INIT;
+		pxProfile->pxGCQInstance = NULL;
+		pxCfg->pvProfile = pxProfile;
+		ulProfilesAllocated++;
+
+		xStatus = xGCQInit(&pxProfile->pxGCQInstance,
+				   xLocalCfg.pvIOAccess, xMode, xIntMode,
+				   xFlags, pxCfg->ullBaseAddress,
+				   pxCfg->ullRingAddress, pxCfg->ulRingLength,
+				   pxCfg->ulSubmissionQueueSlotSize,
+				   pxCfg->ulCompletionQueueSlotSize);
+		if (GCQ_ERRORS_NONE == xStatus) {
+			pxProfile->xState = FW_IF_GCQ_STATE_OPENED;
+		}
+		vOSAL_TableUnlock();
+
+		if (GCQ_ERRORS_NONE == xStatus) {
+			PLL_DBG(FW_IF_GCQ_NAME, "FW_IF_GCQ_open (%s)\r\n",
+				(FW_IF_GCQ_MODE_PRODUCER == pxCfg->xMode)
+					? ("Producer")
+					: ("Consumer"));
+		}
+		if ((GCQ_ERRORS_NONE == xStatus) &&
+		    (FW_IF_GCQ_MODE_CONSUMER == pxCfg->xMode)) {
+			int iAttempts = 0;
+
+			while (1) {
+				xStatus = xGCQAttachConsumer(
+					pxProfile->pxGCQInstance);
+				iAttempts++;
+
+				if ((GCQ_ATTACH_MAX_ATTEMPTS <= iAttempts) ||
+				    (GCQ_ERRORS_NONE == xStatus) ||
+				    iOSAL_Stopped(pxCfg->pbStop)) {
+					break;
+				}
+
+				iOSAL_Task_SleepMs(GCQ_ATTACH_RETRY_TIMEOUT_MS);
+			}
+
+			if (GCQ_ERRORS_NONE == xStatus) {
+				pxProfile->xState = FW_IF_GCQ_STATE_ATTACHED;
+				PLL_DBG(FW_IF_GCQ_NAME, "Attached ok!\r\n");
+			} else {
+				iStopped = iOSAL_Stopped(pxCfg->pbStop);
+			}
+		}
+
+		if (GCQ_ERRORS_NONE != xStatus) {
+			vOSAL_TableLock();
+			if (FW_IF_GCQ_STATE_INIT != pxProfile->xState) {
+				(void)xGCQDeinit(pxProfile->pxGCQInstance);
+			}
+			pxProfile->pxGCQInstance = NULL;
+			pxProfile->xState = FW_IF_GCQ_STATE_CLOSED;
+			pxCfg->pvProfile = NULL;
+			ulProfilesAllocated--;
+			vOSAL_TableUnlock();
+		}
+
+		return iStopped ? FW_IF_GCQ_ERRORS_STOPPED
+				: prvxMapIFDriverReturnCode(xStatus);
 	}
 }
 
-/**
- * @brief   Local implementation of FW_IF_close
- */
 static uint32_t prvGCQClose(void *pvFWIf)
 {
 	FW_IF_CFG *pxThisIf = (FW_IF_CFG *)pvFWIf;
@@ -462,6 +368,7 @@ static uint32_t prvGCQClose(void *pvFWIf)
 			return FW_IF_GCQ_ERRORS_NOT_SUPPORTED;
 		}
 
+		vOSAL_TableLock();
 		xStatus = xGCQDeinit(pxProfile->pxGCQInstance);
 		if (GCQ_ERRORS_NONE == xStatus) {
 			pxProfile->xState = FW_IF_GCQ_STATE_CLOSED;
@@ -469,14 +376,12 @@ static uint32_t prvGCQClose(void *pvFWIf)
 		} else {
 			xRet = prvxMapIFDriverReturnCode(xStatus);
 		}
+		vOSAL_TableUnlock();
 
 		return xRet;
 	}
 }
 
-/**
- * @brief   Local implementation of FW_IF_write
- */
 static uint32_t prvGCQWrite(void *pvFWIf, uint64_t ullDstPort, uint8_t *pucData,
 			    uint32_t ulSize, uint32_t ulTimeoutMs)
 {
@@ -516,16 +421,12 @@ static uint32_t prvGCQWrite(void *pvFWIf, uint64_t ullDstPort, uint8_t *pucData,
 		xStatus = xGCQProduceData(pxProfile->pxGCQInstance, pucData,
 					  ulSize);
 
-		/* Map error return code */
 		xRet = prvxMapIFDriverReturnCode(xStatus);
 
 		return xRet;
 	}
 }
 
-/**
- * @brief   Local implementation of FW_IF_read
- */
 static uint32_t prvGCQRead(void *pvFWIf, uint64_t ullSrcPort, uint8_t *pucData,
 			   uint32_t *pulSize, uint32_t ulTimeoutMs)
 {
@@ -574,9 +475,6 @@ static uint32_t prvGCQRead(void *pvFWIf, uint64_t ullSrcPort, uint8_t *pucData,
 	}
 }
 
-/**
- * @brief   Local implementation of FW_IF_ioctrl
- */
 static uint32_t prvGCQIOCtrl(void *pvFWIf, uint32_t ulOption, void *pvValue)
 {
 	FW_IF_CFG *pxThisIf = (FW_IF_CFG *)pvFWIf;
@@ -605,15 +503,9 @@ static uint32_t prvGCQIOCtrl(void *pvFWIf, uint32_t ulOption, void *pvValue)
 
 		pxProfile = (FW_IF_GCQ_PROFILE_TYPE *)pxCfg->pvProfile;
 
-		/*
-        * Specialization options supported outside definition of standard API.
-        */
 		switch (ulOption) {
 		case FW_IF_COMMON_IOCTRL_FLUSH_TX:
 		case FW_IF_COMMON_IOCTRL_FLUSH_RX:
-			/*
-                * Handle common IOCTL's.
-                */
 			break;
 
 		case FW_IF_COMMON_IOCTRL_GET_RX_MODE:
@@ -626,9 +518,6 @@ static uint32_t prvGCQIOCtrl(void *pvFWIf, uint32_t ulOption, void *pvValue)
 			break;
 
 		case FW_IF_GCQ_IOCTRL_SET_OPAQUE_HANDLE:
-			/*
-                * Set the opaque handle used by calling API to store a reference.
-                */
 			pxProfile->ulIOHandle = *(uint32_t *)pvValue;
 			PLL_DBG(FW_IF_GCQ_NAME,
 				"GCQ IOCTL - set opaque handle 0x%x\r\n",
@@ -636,9 +525,6 @@ static uint32_t prvGCQIOCtrl(void *pvFWIf, uint32_t ulOption, void *pvValue)
 			break;
 
 		case FW_IF_GCQ_IOCTRL_GET_OPAQUE_HANDLE:
-			/*
-                *Get the opaque handle used by calling API to retreive a reference.
-                */
 			PLL_DBG(FW_IF_GCQ_NAME,
 				"GCQ IOCTL - get opaque handle 0x%x\r\n",
 				pxProfile->ulIOHandle);
@@ -657,9 +543,6 @@ static uint32_t prvGCQIOCtrl(void *pvFWIf, uint32_t ulOption, void *pvValue)
 	}
 }
 
-/**
- * @brief   Local implementation of FW_IF_bindCallback
- */
 static uint32_t prvGCQBindCallback(void *pvFWIf, FW_IF_callback *pxNewFunc)
 {
 	FW_IF_GCQ_ERRORS_TYPE xRet = FW_IF_GCQ_ERRORS_NONE;
@@ -680,23 +563,12 @@ static uint32_t prvGCQBindCallback(void *pvFWIf, FW_IF_callback *pxNewFunc)
 		return FW_IF_ERRORS_PARAMS;
 	};
 
-	/*
-     * Binds in callback provided to the FW_IF.
-     * Callback will be invoked when by the driver when event occurs.
-     */
 	pxThisIf->raiseEvent = pxNewFunc;
 	PLL_DBG(FW_IF_GCQ_NAME, "FW_IF_bindCallback called\r\n");
 
 	return xRet;
 }
 
-/*****************************************************************************/
-/* public functions                                                          */
-/*****************************************************************************/
-
-/**
- * @brief   initialisation function for GCQ interfaces (generic across all GCQ interfaces)
- */
 uint32_t ulFW_IF_GCQ_Init(FW_IF_GCQ_INIT_CFG *pxCfg)
 {
 	FW_IF_GCQ_ERRORS_TYPE xRet = FW_IF_GCQ_ERRORS_NONE;
@@ -710,11 +582,6 @@ uint32_t ulFW_IF_GCQ_Init(FW_IF_GCQ_INIT_CFG *pxCfg)
 	if (FW_IF_FALSE != iInitialised) {
 		xRet = (FW_IF_GCQ_ERRORS_TYPE)FW_IF_ERRORS_DRIVER_IN_USE;
 	} else {
-		/*
-         * Bind in register and memory R/W function pointers
-         * and assign to the local profile to be used by all
-         * GCQ instances
-         */
 		xGCQIOAccess.xGCQReadMem32 = prvulReadMemReg32;
 		xGCQIOAccess.xGCQWriteMem32 = prvvWriteMemReg32;
 		xGCQIOAccess.xGCQReadReg32 = prvulReadMemReg32;
@@ -728,17 +595,11 @@ uint32_t ulFW_IF_GCQ_Init(FW_IF_GCQ_INIT_CFG *pxCfg)
 	return xRet;
 }
 
-/**
- * @brief   deinitialisation function for GCQ interfaces
- */
 void ulFW_IF_GCQ_Deinit(void)
 {
 	iInitialised = FW_IF_FALSE;
 }
 
-/**
- * @brief   opens an instance of the GCQ interface
- */
 uint32_t ulFW_IF_GCQ_Create(FW_IF_CFG *xFWIf, FW_IF_GCQ_CFG *xGCQCfg)
 {
 	FW_IF_GCQ_ERRORS_TYPE xRet = FW_IF_GCQ_ERRORS_NONE;
@@ -752,7 +613,6 @@ uint32_t ulFW_IF_GCQ_Create(FW_IF_CFG *xFWIf, FW_IF_GCQ_CFG *xGCQCfg)
 		return FW_IF_ERRORS_INVALID_CFG;
 	}
 
-	/* Validate the configuration provided */
 	if ((MAX_FW_IF_GCQ_MODE > xGCQCfg->xMode) &&
 	    (MAX_FW_IF_GCQ_INTERRUPT_MODE > xGCQCfg->xInterruptMode)) {
 		FW_IF_CFG myLocalIf = { .upperFirewall = GCQ_UPPER_FIREWALL,
@@ -774,9 +634,6 @@ uint32_t ulFW_IF_GCQ_Create(FW_IF_CFG *xFWIf, FW_IF_GCQ_CFG *xGCQCfg)
 	return xRet;
 }
 
-/**
- * @brief    Print all the stats gathered by the driver
- */
 int iFW_IF_GCQ_PrintStatistics(void)
 {
 	FW_IF_GCQ_ERRORS_TYPE xRet =
@@ -785,9 +642,6 @@ int iFW_IF_GCQ_PrintStatistics(void)
 	return xRet;
 }
 
-/**
- * @brief    Clears all the stats gathered by the driver
- */
 int iFW_IF_GCQ_ClearStatistics(void)
 {
 	FW_IF_GCQ_ERRORS_TYPE xRet =

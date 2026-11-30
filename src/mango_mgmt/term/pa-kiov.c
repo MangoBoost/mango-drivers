@@ -1,11 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost VirtIO - PA-addressed kiov helpers
- *
- * Copies data between PA-addressed descriptor chains (struct
- * mango_mgmt_kiov, filled by vring_host.c) and flat kernel buffers.
- * Used by the virtio-console bridge kthreads.
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -14,11 +8,6 @@
 #include <linux/mm.h>
 #include "pa-kiov.h"
 
-/* ===== Utilities ===== */
-
-/**
- * mango_mgmt_kiov_total_len - sum remaining bytes in a chain
- */
 size_t mango_mgmt_kiov_total_len(const struct mango_mgmt_kiov *kiov)
 {
 	size_t total = 0;
@@ -28,12 +17,6 @@ size_t mango_mgmt_kiov_total_len(const struct mango_mgmt_kiov *kiov)
 		total += kiov->iov[i].iov_len;
 	return total;
 }
-
-/* ===== kiov advance helper (shared by to_buf / from_buf) =====
- *
- * After processing a segment fully (iov_len drops to 0), restore the
- * original base/len so the chain reads again, and step kiov->i forward.
- * kiov->consumed tracks the running total within the current segment. */
 
 static inline void kiov_maybe_advance(struct mango_mgmt_kiov *kiov)
 {
@@ -45,16 +28,6 @@ static inline void kiov_maybe_advance(struct mango_mgmt_kiov *kiov)
 	}
 }
 
-/* ===== kiov → flat buffer ===== */
-
-/**
- * mango_mgmt_pa_kiov_to_buf - Copy from PA-addressed kiov to buffer.
- * @buf:  destination kernel buffer
- * @kiov: source scatter-gather list (PA addresses)
- * @len:  max bytes to copy
- *
- * Returns bytes copied (< len if kiov is exhausted or page invalid).
- */
 ssize_t mango_mgmt_pa_kiov_to_buf(void *buf, struct mango_mgmt_kiov *kiov,
 				  size_t len)
 {
@@ -97,16 +70,6 @@ ssize_t mango_mgmt_pa_kiov_to_buf(void *buf, struct mango_mgmt_kiov *kiov,
 	return len - remaining;
 }
 
-/* ===== flat buffer → kiov ===== */
-
-/**
- * mango_mgmt_pa_kiov_from_buf - Copy from buffer into PA-addressed kiov.
- * @kiov: destination scatter-gather list (PA addresses)
- * @buf:  source kernel buffer
- * @len:  max bytes to copy
- *
- * Returns bytes copied (< len if kiov is exhausted or page invalid).
- */
 ssize_t mango_mgmt_pa_kiov_from_buf(struct mango_mgmt_kiov *kiov,
 				    const void *buf, size_t len)
 {

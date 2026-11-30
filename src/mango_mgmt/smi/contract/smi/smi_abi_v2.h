@@ -1,13 +1,6 @@
-// SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause
+/* SPDX-License-Identifier: GPL-2.0 OR BSD-2-Clause */
 /*
- * smi_abi_v2.h - the second wire generation: its verbs, its frames and its words
- *
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
- */
-
-/*
- * Both repositories hold this under smi_abi.h's law: firmware drops it at the
- * next promotion, and the driver keeps it while a card in the field speaks it.
  */
 
 #ifndef SMI_ABI_V2_H
@@ -15,317 +8,298 @@
 
 #include "contract/smi/smi_abi.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-/* This generation's bit: its opcodes carry nibble 1. */
-#define SMI_GEN_BIT_V2    SMI_GEN_BIT(1)
-
-/* The verbs a kernel sends, by opcode: the high byte is the group, its high
- * nibble the generation. */
-enum smi_v2_opcode {
-  SmiV2Opcode_Negotiate  = 0x1000,
-  SmiV2Opcode_Ping       = 0x1001,
-  /* 0x1002 Abort: burned */
-  SmiV2Opcode_Release    = 0x1003,
-  SmiV2Opcode_Describe   = 0x1100,
-  SmiV2Opcode_EepromRw   = 0x1200,
-  /* 0x1201 ModuleRw: burned */
-  SmiV2Opcode_QsfpRw     = 0x1202,
-  SmiV2Opcode_LedCtl     = 0x1203,
-  SmiV2Opcode_FlashWrite = 0x1300,
-  SmiV2Opcode_FlashCopy  = 0x1301,
-  SmiV2Opcode_BootSelect = 0x1302,
-  SmiV2Opcode_LogLevel   = 0x1400,
-  /* 0x1401 StatsReset: burned */
-  SmiV2Opcode_ShellExec  = 0x1402,
+enum smi_scope {
+	SMI_SCOPE_KERNEL = 0,
+	SMI_SCOPE_CONFIG = 1,
+	SMI_SCOPE_DEBUG_READ = 2,
+	SMI_SCOPE_DEBUG_WRITE = 3,
+	SMI_SCOPE_DEBUG_FULL = 4,
 };
 
-/* A nonzero status reads, known or not, as its range: refused, retry, failed, in
- * progress; 0 and 3 are the probe's. Columns: name * wire value * errno. */
-#define SMI_V2_STATUS_LIST(X)                                                   \
-  X(Success, 0x00, 0)                                                           \
-  X(InvalidValue, 0x02, -EINVAL)  /* a value out of range                    */ \
-  X(BadOpcode, 0x03, -EOPNOTSUPP) /* no such verb or op                      */ \
-  X(BadLength, 0x04, -EPROTO)     /* pay_len, or the frame                   */ \
-  X(BadField, 0x05, -EPROTO)      /* a flag, reserved byte or window         */ \
-  X(NoResource, 0x06, -ENOBUFS)   /* val = the bytes it takes                */ \
-  X(Stale, 0x07, -ESTALE)         /* gone: val = epoch now, or the stream    */ \
-  X(Conflict, 0x08, -EALREADY)    /* val = the control gen now               */ \
-  X(Busy, 0x40, -EALREADY)        /* held by another; detail says who        */ \
-  X(NotReady, 0x41, -ENODATA)     /* not now: nothing yet, or mode refuses   */ \
-  X(Congested, 0x42, -EAGAIN)     /* nothing taken: ask again shortly        */ \
-  X(Quiescing, 0x43, -EAGAIN)     /* val = at most ms until earlier asks end */ \
-  X(Resync, 0x44, -EAGAIN)        /* negotiate on this lane, then ask        */ \
-  X(Failure, 0x80, -EIO)                                                        \
-  X(Timeout, 0x81, -ETIMEDOUT) /* the slice is free, the outcome unknown  */    \
-  X(VerifyFailed, 0x82, -EBADMSG)                                               \
-  X(Accepted, 0xC0, -EPROTO) /* val = the op id; a row that asked reads it */
-
-#define SMI_X(name, v, err) SmiV2Status_##name = (v),
-enum smi_v2_status {
-  SMI_V2_STATUS_LIST(SMI_X)
+struct smi_desc_verb {
+	u16 opcode;
+	u8 scope;
+	u8 rsvd0;
+	u32 timeout_ms;
+	u16 args_len;
+	u16 rsvd1;
+	u32 in_max;
+	u32 out_max;
+	u32 off_align;
 };
+
+#define SMI_DESC_VERB_MIN_BYTES 24u
+static_assert(offsetofend(struct smi_desc_verb, off_align) == SMI_DESC_VERB_MIN_BYTES, "Verb's min bytes");
+static_assert(sizeof(struct smi_desc_verb) == SMI_DESC_VERB_MIN_BYTES, "Verb");
+#define SMI_DESC_VERB_KEY_BYTES offsetofend(struct smi_desc_verb, opcode)
+
+static inline u64 smi_verb_need(const struct smi_desc_verb *verb)
+{
+	const u64 in = (u64)verb->args_len + verb->in_max;
+
+	return (in > verb->out_max) ? in : verb->out_max;
+}
+
+#define SMI_PORT_MAX 8u
+
+#define SMI_PORT_MAC_LIST(X)                                              \
+	X(NONE, 0) \
+	X(DCMAC, 1)
+
+#define SMI_X(name, v) SMI_PORT_MAC_##name = (v),
+enum smi_port_mac { SMI_PORT_MAC_LIST(SMI_X) };
+
 #undef SMI_X
 
-enum smi_v2_status_class {
-  SmiV2Class_Refused  = 0,
-  SmiV2Class_Retry    = 1,
-  SmiV2Class_Failed   = 2,
-  SmiV2Class_Progress = 3,
+enum smi_dcmac_mode {
+	SMI_DCMAC_MODE_FIXED_E = 1,
 };
+
+#define SMI_PORT_SPEED_LIST(X) \
+	X(100G, 0, 100000)     \
+	X(200G, 1, 200000)     \
+	X(400G, 2, 400000)
+
+#define SMI_X(name, bit, mbps) SMI_PORT_SPEED_##name##_BIT = (bit),
+enum smi_port_speed { SMI_PORT_SPEED_LIST(SMI_X) };
+
+#undef SMI_X
+
+#define SMI_PORT_FEC_LIST(X)                     \
+	X(OFF, 1)                                \
+	X(RS528, 2) \
+	X(RS544, 3)
+
+#define SMI_X(name, v) SMI_PORT_FEC_##name = (v),
+enum smi_port_fec { SMI_PORT_FEC_LIST(SMI_X) };
+
+#undef SMI_X
+
+#define SMI_PORT_MEDIUM_LIST(X)     \
+	X(CR, 1) \
+	X(SR, 2)                    \
+	X(DR, 3)                    \
+	X(FR, 4)                    \
+	X(LR, 5)
+
+#define SMI_X(name, v) SMI_PORT_MEDIUM_##name = (v),
+enum smi_port_medium { SMI_PORT_MEDIUM_LIST(SMI_X) };
+
+#undef SMI_X
+
+#define SMI_PORT_LM_LIST(X)           \
+	X(100G_CR4, 0, 100000, 4, CR) \
+	X(100G_SR4, 1, 100000, 4, SR) \
+	X(100G_LR4, 2, 100000, 4, LR) \
+	X(200G_CR4, 3, 200000, 4, CR) \
+	X(200G_SR4, 4, 200000, 4, SR) \
+	X(200G_DR4, 5, 200000, 4, DR) \
+	X(200G_FR4, 6, 200000, 4, FR) \
+	X(200G_LR4, 7, 200000, 4, LR)
+
+#define SMI_X(name, bit, mbps, lanes, medium) SMI_PORT_LM_##name##_BIT = (bit),
+enum smi_port_lm { SMI_PORT_LM_LIST(SMI_X) };
+
+#undef SMI_X
+
+#define SMI_PORT_PAUSE_RX 0x1u
+#define SMI_PORT_PAUSE_TX 0x2u
+
+#define SMI_PORT_RUN_LIST(X)                                              \
+	X(PRBS, 0) \
+	X(LOOPBACK, 1)
+
+#define SMI_X(name, v) SMI_PORT_RUN_##name = (v),
+enum smi_port_run_kind { SMI_PORT_RUN_LIST(SMI_X) SMI_PORT_RUN_END };
+
+#undef SMI_X
+
+struct smi_desc_port {
+	u8 hw_port;
+	u8 cage;
+	u8 lane_cnt;
+	u8 mac_kind;
+	u8 pause;
+	u8 reset_domain;
+	u16 diag;
+	u64 link_modes;
+	u32 speeds;
+	u32 fec_mask;
+	u8 mac_first_client;
+	u8 mac_clients;
+	u8 mac_mode;
+	u8 rsvd[5];
+};
+
+#define SMI_DESC_PORT_MIN_BYTES 32u
+static_assert(offsetofend(struct smi_desc_port, rsvd) == SMI_DESC_PORT_MIN_BYTES, "Port's min bytes");
+static_assert(SMI_PORT_MAX <= 8, "reset_domain holds a bit per hw_port");
+#define SMI_DESC_PORT_KEY_BYTES offsetofend(struct smi_desc_port, hw_port)
+
+enum smi_v2_status {
+	SMI_V2_STATUS_SUCCESS = 0x00,
+	SMI_V2_STATUS_BAD_FIELD = 0x01,
+	SMI_V2_STATUS_BAD_LENGTH = 0x02,
+	SMI_V2_STATUS_BAD_OPCODE = 0x03,
+	SMI_V2_STATUS_INVALID_VALUE = 0x04,
+	SMI_V2_STATUS_NO_RESOURCE = 0x05,
+	SMI_V2_STATUS_STALE = 0x06,
+	SMI_V2_STATUS_CONFLICT = 0x07,
+	SMI_V2_STATUS_OUT_OF_SERVICE = 0x08,
+	SMI_V2_STATUS_BUSY = 0x40,
+	SMI_V2_STATUS_NOT_READY = 0x41,
+	SMI_V2_STATUS_CONGESTED = 0x42,
+	SMI_V2_STATUS_QUIESCING = 0x43,
+	SMI_V2_STATUS_RESYNC = 0x44,
+	SMI_V2_STATUS_FAILURE = 0x80,
+	SMI_V2_STATUS_TIMEOUT = 0x81,
+	SMI_V2_STATUS_VERIFY_FAILED = 0x82,
+	SMI_V2_STATUS_ACCEPTED = 0xC0,
+};
+
+static_assert(SMI_V2_STATUS_BAD_OPCODE == SMI_PROBE_NO_VERB, "an unknown verb reads as the probe's no-such-verb");
+
+enum smi_v2_status_class {
+	SMI_V2_CLASS_REFUSED = 0,
+	SMI_V2_CLASS_RETRY = 1,
+	SMI_V2_CLASS_FAILED = 2,
+	SMI_V2_CLASS_PROGRESS = 3,
+};
+
 #define SMI_V2_STATUS_CLASS(s) ((enum smi_v2_status_class)(((s) >> 6) & 0x3u))
 
-/*---- what a repository is, told rather than shaped ------------------------
- * A Describe answer is a chain of records: the {type, len} prefix lets one be
- * added and an older reader skip it. Each body states its baseline beside it. */
-enum smi_tlv_type {
-  /* 0x02 Caps, 0x03 Features, 0x04 Repos: burned */
-  /* 0x05 Versions, 0x06 Limits: burned */
-  /* 0x07 Cells: burned */
-  SmiTlv_Sensor     = 0x08,
-  SmiTlv_BoardField = 0x09,
-  SmiTlv_FptHeader  = 0x0A,
-  SmiTlv_Partition  = 0x0B,
+enum smi_v2_reason {
+	SMI_PORT_REASON_LEASED = 0x01,
+	SMI_PORT_REASON_APPLYING = 0x02,
+	SMI_PORT_REASON_RECOVERING = 0x03,
+	SMI_PORT_REASON_RUNNING = 0x04,
 };
 
-/* One record per instance: a card may gain a sensor, board field or partition
- * and an older host reads those it knows; its kind is SMI_REPO_LIST's payload. */
+#define SMI_V2_REASON_PRIVATE 0x80u
 
-/* One sensor. Its type is its rid, so nothing here restates it; the reading
- * itself is a published cell, because it changes and these do not. */
-struct smi_tlv_sensor {
-  uint8_t rid;      /* SmiRepo_*                                    */
-  uint8_t id;       /* ordinal within that repository, one based    */
-  int8_t  unit_exp; /* the reading is value x 10^unit_exp           */
-  uint8_t mask;     /* SmiSensMask_*: which thr[] slots were given  */
-  uint8_t kind;     /* SmiSensorKind_*: the column a host may branch on */
-  uint8_t rsvd[3];
-  int32_t thr[SMI_THR_CNT]; /* indexed by SmiThr_*, the mask's bit position */
-  char    name[32];         /* NUL terminated, display only                  */
-};
-#define SMI_TLV_SENSOR_BASELINE 64u
-static_assert(sizeof(struct smi_tlv_sensor) >= SMI_TLV_SENSOR_BASELINE, "Sensor may only grow");
-
-/* One board-identity field, named by its number rather than its place. The
- * numbering follows the identity EEPROM, which is firmware's to grow: a host
- * declares only the numbers it serves and steps over the rest by length. */
-struct smi_tlv_board_field {
-  uint8_t field; /* the number, firmware's to grow       */
-  uint8_t len;   /* valid bytes of body                 */
-  uint8_t rsvd[2];
-  uint8_t body[32];
-};
-#define SMI_TLV_BOARD_FIELD_BASELINE 36u
-static_assert(sizeof(struct smi_tlv_board_field) >= SMI_TLV_BOARD_FIELD_BASELINE, "BoardField may only grow");
-
-/* One flash device's partition table, followed by its entries. */
-struct smi_tlv_fpt_header {
-  uint8_t device; /* which boot device                       */
-  uint8_t version;
-  uint8_t hdr_size;
-  uint8_t entry_size;
-  uint8_t num_entries; /* Partition records this device has  */
-  uint8_t rsvd[3];
-};
-#define SMI_TLV_FPT_HEADER_BASELINE 8u
-static_assert(sizeof(struct smi_tlv_fpt_header) >= SMI_TLV_FPT_HEADER_BASELINE, "FptHeader may only grow");
-
-struct smi_tlv_partition {
-  uint8_t  device;
-  uint8_t  index;
-  uint16_t rsvd;
-  uint32_t type;
-  uint32_t base;
-  uint32_t size;
-};
-#define SMI_TLV_PARTITION_BASELINE 16u
-static_assert(sizeof(struct smi_tlv_partition) >= SMI_TLV_PARTITION_BASELINE, "Partition may only grow");
-
-/* Both flash records open with the device they belong to, so a reader can sort
- * a chain by device before it knows which of the two it is holding. */
-static_assert(offsetof(struct smi_tlv_fpt_header, device) == 0, "a flash header names its device first");
-static_assert(offsetof(struct smi_tlv_partition, device) == 0, "a partition names its device first");
-
-/*---- frames --------------------------------------------------------------*/
-
-/* A request is a header and a payload within one SQ slot: the payload grows at
- * its end, up to the slot's 32 bytes less the header. */
-#define SMI_V2_REQ_HDR_BYTES 16
-#define SMI_V2_PAY_MAX       16
-
-struct smi_v2_req_hdr { /* 16 bytes, no bitfields */
-  uint16_t opcode;      /* [0,2)   the generation anchor firmware reads */
-  uint16_t pay_len;     /* [2,4)   payload bytes that follow: the verb's baseline up to
-                         *         SMI_V2_PAY_MAX, a multiple of 4 */
-  uint16_t cid;         /* [4,6)   v1's cid halfword: a v1 card refusing this
-                         *         frame echoes a cid to match (anchor below) */
-  uint8_t  ctx;         /* [6,7)   the sending host context, per lane: 0 = the kernel */
-  uint8_t  flags;       /* [7,8)   none defined: nonzero is refused */
-  uint32_t win_off;     /* [8,12)  slice offset FROM THE DATA REGION; 0 with no window */
-  uint32_t win_len;     /* [12,16) slice length this request owns; 0 with no window */
+struct smi_port_cfg {
+	u8 admin;
+	u8 fec;
+	u8 pause;
+	u8 rsvd;
+	u32 speed_mbps;
 };
 
-/* Payloads carry only what the verb itself needs: the slice moved to the header,
- * which took v1's addr and its duplicated length with it. */
+static_assert(sizeof(struct smi_port_cfg) == 8, "a port's settings");
 
-/* The line between two host sessions on a lane: earlier answers leave first.
- * The host names itself for the card's log. */
-struct smi_v2_nego_pay {
-  uint32_t nonce;     /* echoed in detail, so an earlier Negotiate's answer cannot pass */
-  uint32_t host_ver;  /* the host kernel's version code, 0 if not stated */
-  uint32_t drv_build; /* how this host build is named: the head of its
-                       * commit, else a packed package version, else 0 */
+#define SMI_PORT_CFG_ADMIN 0x1u
+#define SMI_PORT_CFG_FEC 0x2u
+#define SMI_PORT_CFG_PAUSE 0x4u
+#define SMI_PORT_CFG_SPEED 0x8u
+
+struct smi_v2_port_in {
+	u32 hw_port;
 };
 
-struct smi_v2_ping_pay {
-  uint32_t nonce; /* echoed in the answer's val */
+static_assert(sizeof(struct smi_v2_port_in) == 4, "a port's arguments");
+
+struct smi_pub_prefix {
+	u16 fmt;
+	u16 hdr_len;
+	u32 seq;
 };
 
-/* Drop what one host context holds on this lane. */
-struct smi_v2_release_pay {
-  uint8_t ctx; /* nonzero */
-  uint8_t rsvd[3];
+static_assert(sizeof(struct smi_pub_prefix) == 8, "a section prefix: fmt, hdr_len, seq");
+
+struct smi_pub_array {
+	struct smi_pub_prefix prefix;
+	u32 cnt;
+	u32 stride;
 };
 
-/* Ask a repository what it holds: a chain of records in the slice, one per
- * instance, of the kind its payload kind decides. Values are published. */
-struct smi_v2_desc_pay {
-  uint8_t rid; /* SmiRepo_* */
-  uint8_t rsvd[3];
+static_assert(sizeof(struct smi_pub_array) == 16, "the array head: prefix, cnt, stride");
+
+#define SMI_PORT_OPER_LIST(X)                                        \
+	X(UP, 1)                                                     \
+	X(DOWN, 2)                                                   \
+	X(INITIALIZING, 3) \
+	X(RECOVERING, 4) \
+	X(DIAGNOSTIC, 5)
+
+#define SMI_X(name, v) SMI_PORT_OPER_##name = (v),
+enum smi_port_oper { SMI_PORT_OPER_LIST(SMI_X) };
+
+#undef SMI_X
+
+#define SMI_PORT_DOWN_LIST(X)                                                           \
+	X(NO_MODULE, 1, module) \
+	X(MODULE_NOT_READY, 2, module) \
+	X(MODULE_OVERHEAT, 3, module) \
+	X(NO_SIGNAL, 4, pmd) \
+	X(FEC_UNALIGNED, 5, fec) \
+	X(FEC_HI_SER, 6, fec) \
+	X(NO_BLOCK_LOCK, 7, pcs) \
+	X(NO_AM_LOCK, 8, pcs) \
+	X(PCS_UNALIGNED, 9, pcs) \
+	X(HI_BER, 10, pcs) \
+	X(LOCAL_FAULT, 11, mac) \
+	X(REMOTE_FAULT, 12, mac)
+
+#define SMI_X(name, v, sublayer) SMI_PORT_DOWN_##name = (v),
+enum smi_port_down { SMI_PORT_DOWN_LIST(SMI_X) };
+
+#undef SMI_X
+
+#define SMI_PORT_EV_LIST(X) \
+	X(LINK_DOWN, 0)     \
+	X(LOCAL_FAULT, 1)   \
+	X(REMOTE_FAULT, 2)  \
+	X(HI_BER, 3)        \
+	X(FEC_HI_SER, 4)    \
+	X(REINIT, 5)
+
+#define SMI_X(name, v) SMI_PORT_EV_##name = (v),
+enum smi_port_ev { SMI_PORT_EV_LIST(SMI_X) SMI_PORT_EV_END };
+
+#undef SMI_X
+
+#define SMI_PORT_MOD_LIST(X) \
+	X(PRESENT, 0)        \
+	X(READY, 1)          \
+	X(LOS, 2)            \
+	X(OVERTEMP, 3)
+
+#define SMI_X(name, bit) SMI_PORT_MOD_##name##_MASK = 1u << (bit),
+enum smi_port_mod_mask { SMI_PORT_MOD_LIST(SMI_X) };
+
+#undef SMI_X
+
+#define SMI_PORT_FAULT_LIST(X) X(CLEANUP, 0)
+
+#define SMI_X(name, bit) SMI_PORT_FAULT_##name##_MASK = 1u << (bit),
+enum smi_port_fault_mask { SMI_PORT_FAULT_LIST(SMI_X) };
+
+#undef SMI_X
+
+#define SMI_PORT_VALID_DOWN 0x01u
+#define SMI_PORT_VALID_MODULE 0x02u
+
+struct smi_pub_port_status {
+	struct smi_pub_prefix prefix;
+	u32 reset_seq;
+	u32 config_seq;
+	u32 module_epoch;
+	u32 speed_mbps;
+	u16 down;
+	u8 oper;
+	u8 mac_ready;
+	u8 medium;
+	u8 fec;
+	u8 module;
+	u8 faults;
+	u8 valid;
+	u8 rsvd[3];
+	struct smi_port_cfg cfg;
+	u32 events[SMI_PORT_EV_END];
 };
 
-/* One window of a cage's map. Anti-ABA: the epoch says "the module I read is
- * still seated", control_gen "no other host wrote since I read". The answer's
- * val and win_used are as smi_abi_qsfp.h states beside the op list. */
-struct smi_v2_qsfp_pay {
-  uint8_t  cage;
-  uint8_t  bank;                 /* banked pages (10h and up) only, else 0                      */
-  uint8_t  page;                 /* Upper page, never FFh; an offset below 128 is Lower whatever it says */
-  uint8_t  offset;               /* the standard's own byte address                             */
-  uint8_t  len;                  /* 1..128, whatever the op                                     */
-  uint8_t  op;                   /* SmiQsfpOp_*                                                 */
-  uint16_t expected_control_gen; /* Write and CdbWrite: a mismatch is Conflict    */
-  uint32_t expected_module_epoch;
-};
+#define SMI_PUB_PORT_STATUS_FMT 1u
+#define SMI_PUB_PORT_STATUS_MIN_BYTES 68u
+static_assert(offsetofend(struct smi_pub_port_status, events[SMI_PORT_EV_REINIT]) == SMI_PUB_PORT_STATUS_MIN_BYTES, "PortStatus's min bytes");
 
-struct smi_v2_led_pay {
-  uint8_t  op;    /* SmiLedOp_* */
-  uint8_t  id;    /* the LED a force or a release names */
-  uint8_t  color; /* ForceOn: 0 green, 1 yellow */
-  uint8_t  rsvd;
-  uint32_t timeout_s; /* BeaconOn and the forces: 1 to 600 */
-};
-
-struct smi_v2_rw_pay {
-  uint32_t dev_off; /* offset within the device, not the window */
-  uint8_t  rw;      /* SmiRw_*  */
-  uint8_t  rsvd[3];
-};
-
-/* Flash-write flags. Named bits rather than a bitfield, for the reason the file
- * header gives. */
-#define SMI_WR_LAST_PACKET    0x01u /* final packet of the download */
-#define SMI_WR_UPDATE_FPT     0x02u /* the image is a partition table */
-
-/* The answer side, in the last packet's val: the image landed with no SHA
- * footer, so nothing was checked. ANS names the side; it never rides flags. */
-#define SMI_WR_ANS_UNVERIFIED 0x01u
-
-struct smi_v2_wr_pay {
-  uint32_t off; /* this packet's byte offset in the image: a multiple of its Verb's off_align */
-  uint8_t  partition;
-  uint8_t  device;
-  uint8_t  flags; /* SMI_WR_LAST_PACKET | SMI_WR_UPDATE_FPT */
-  uint8_t  rsvd;
-};
-
-struct smi_v2_cp_pay {
-  uint8_t src_device;
-  uint8_t src_partition;
-  uint8_t dst_device;
-  uint8_t dst_partition;
-};
-
-struct smi_v2_boot_pay {
-  uint8_t partition;
-  uint8_t rsvd[3];
-};
-
-/*---- log level -- one module, or the global mirror gate --------------------
- * A module is named by the FNV-1a 32 of its tag string: an id is build-local,
- * the tag is what crosses. Over the tag's bytes, terminator excluded, from
- * 2166136261, per byte xor then multiply by 16777619, 32-bit wraparound.
- * Which tags exist is the card's to answer (`log list` prints them). Hash 0
- * is not a module but the global mirror gate, and takes a level 0..4 only.
- *--------------------------------------------------------------------------*/
-struct smi_v2_lvl_pay {
-  uint32_t name_hash; /* FNV-1a 32 of the module's tag; 0 = the global mirror gate */
-  uint8_t  level;     /* 0..4 = hold at that level, 0xFE = follow, 0xFF = off */
-  uint8_t  rsvd[3];
-};
-
-/* One debug-shell line, run and answered in the slice the request names: the
- * host stages the text at [0, cmd_len) and the output comes back from 0, with
- * win_used the output and val what did not fit -- so a host that guessed too
- * small resubmits at win_used + val. status reports delivery and the tier. */
-struct smi_v2_shex_pay {
-  uint16_t cmd_len;
-  uint16_t rsvd;
-};
-
-/* The buffer the card's shell reads a line into, terminator included -- so the
- * longest line a host may send is one less. Stated here so the firmware can
- * assert its own limit against it; the ioctl header, which every tool compiles,
- * carries the host-facing number as a leaf. */
-#define SMI_SHELL_LINE_BYTES             256
-
-/* Every verb answers in this shape: a scalar in val, as its status says, more in
- * the slice, with win_used what the card wrote there -- 0 for a write. */
-struct smi_v2_rsp {
-  uint16_t cid;      /* bytes [0,2): the anchor the host matches on   */
-  uint16_t status;   /* SmiV2Status_*; halfword [2,4) is also what a
-                      * probe reads -- v1 puts a non-zero completion
-                      * state there, v2 puts Success (0)             */
-  uint32_t win_used; /* bytes the card wrote into the slice           */
-  uint32_t val;      /* the one scalar a verb may answer with         */
-  /* A firmware syndrome for the log: a kernel prints it and branches on
-   * nothing. What a verb answers belongs in val. */
-  uint32_t detail;
-};
-/* v2. Sizes first, then the two anchors, then what the shapes promise about
- * each other. Bit order needs no assert here: v2 has no bitfield. */
-static_assert(sizeof(struct smi_v2_req_hdr) == SMI_V2_REQ_HDR_BYTES, "v2 request header is 16 bytes");
-static_assert(sizeof(struct smi_v2_rsp) == SMI_COMPLETION_FRAME_BYTES, "the CQ entry IS the v2 answer");
-/* The generation anchors, v2 half: firmware reads the request opcode and the
- * host reads the answer cid before either knows anything else, so both sit at
- * byte 0. The halfword after the answer's cid is what a probe reads. */
-static_assert(offsetof(struct smi_v2_req_hdr, opcode) == 0, "the v2 opcode is the first halfword");
-/* The anchor the probe depends on: a request's cid sits at [4,6) in BOTH
- * generations, because a v1 card refuses an unknown opcode by echoing the cid
- * from the halfword it keeps it in -- anywhere else and the refusal carries a
- * cid the host cannot match. */
-static_assert(offsetof(struct smi_v2_req_hdr, cid) == 4, "a v2 request's cid is at [4,6)");
-static_assert(offsetof(struct smi_v2_rsp, cid) == 0, "cid occupies bytes [0,2) of a v2 answer");
-static_assert(offsetof(struct smi_v2_rsp, status) == 2, "the probe reads the halfword at [2,4)");
-/* v1 puts its completion state in that same halfword (a bitfield, so offsetof
- * cannot say so here) and a refused probe carries Invalid there, which is
- * non-zero. That is the whole probe rule: zero means v2 answered. */
-
-/* The window slice is in the header, at the same offsets for every verb -- that
- * is what lets the dispatcher bound it once. */
-static_assert(offsetof(struct smi_v2_req_hdr, win_off) == 8, "win_off");
-static_assert(offsetof(struct smi_v2_req_hdr, win_len) == 12, "win_len");
-
-/* What this generation promises about the anchors and the probe. */
-static_assert(offsetof(struct smi_v2_req_hdr, cid) == SMI_REQ_CID_OFF, "the request cid anchor");
-static_assert(offsetof(struct smi_v2_rsp, cid) == SMI_RSP_CID_OFF, "the answer cid anchor");
-static_assert(offsetof(struct smi_v2_rsp, status) == SMI_RSP_PROBE_OFF, "the probe halfword");
-static_assert((int)SmiV2Status_Success == SMI_PROBE_DONE, "success reads as done");
-static_assert((int)SmiV2Status_BadOpcode == SMI_PROBE_NO_VERB, "bad opcode reads as no-such-verb");
-
-#ifdef __cplusplus
-}
 #endif
-#endif /* SMI_ABI_V2_H */

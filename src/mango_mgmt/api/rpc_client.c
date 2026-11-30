@@ -1,12 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module - RPC Client
- *
- * Creates the forward-channel RPC client: Host connects to SoC:1023.
- *
- * Also provides mango_mgmt_rpc_call() — the Host-side synchronous RPC
- * entry point that every project's typed *_rpc.h wrapper routes through.
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -18,12 +11,10 @@
 #include "internal.h"
 #include "../dev.h"
 
-/* ===== RPC program/version descriptors (client-side) ===== */
-
 static struct rpc_stat mango_mgmt_rpc_clnt_stats;
 
 static const struct rpc_version *mango_mgmt_rpc_versions[] = {
-	[MANGO_MGMT_RPC_VERSION] = NULL, /* filled per-instance */
+	[MANGO_MGMT_RPC_VERSION] = NULL,
 };
 
 static const struct rpc_program mango_mgmt_rpc_program = {
@@ -34,7 +25,6 @@ static const struct rpc_program mango_mgmt_rpc_program = {
 	.stats = &mango_mgmt_rpc_clnt_stats,
 };
 
-/* Forward channel version (Host is client, calls SoC) */
 static unsigned int fwd_clnt_counts[MANGO_MGMT_RPC_NPROC];
 
 static const struct rpc_version mango_mgmt_fwd_clnt_version = {
@@ -43,8 +33,6 @@ static const struct rpc_version mango_mgmt_fwd_clnt_version = {
 	.procs = mango_mgmt_fwd_procs,
 	.counts = fwd_clnt_counts,
 };
-
-/* ===== Client init/exit ===== */
 
 int mango_mgmt_rpc_client_init(struct mango_mgmt_dev *dev,
 			       struct mango_mgmt_rpc *rpc, __be32 remote_ip,
@@ -92,21 +80,6 @@ void mango_mgmt_rpc_client_exit(struct mango_mgmt_rpc *rpc)
 	}
 }
 
-/* ===== Host-side synchronous RPC call =====
- *
- * Multiplexes every project op through the single MANGO_MGMT_RPC_CALL
- * sunrpc proc.  The op descriptor is supplied by the caller — the
- * typed wrappers in each project's *_rpc.h hard-code it from compile-
- * time-known codecs — so no project lookup happens here.  This lets a
- * host-only module call into a SoC-only project's _rpc() wrapper
- * without that project being registered on the host.  The SoC dispatcher still does its own
- * project lookup using the prj_id / proj_op put on the wire.
- *
- * Returns: 0 on success; transport errors (negative) from
- *          rpc_call_sync; otherwise the handler-returned status copied
- *          from the first field of the typed reply.  -ENODEV if devid
- *          is unknown, -ENOLINK if the RPC client isn't up yet,
- *          -EINVAL on bad args. */
 int mango_mgmt_rpc_call(int devid, u32 prj_id, u32 proj_op,
 			const struct mango_mgmt_proc_desc *desc,
 			const void *args, void *res)
@@ -146,7 +119,6 @@ int mango_mgmt_rpc_call(int devid, u32 prj_id, u32 proj_op,
 	if (ret)
 		return ret;
 
-	/* Every typed reply struct begins with s32 status. */
 	return ((struct mango_mgmt_rpc_res *)res)->status;
 }
 EXPORT_SYMBOL_GPL(mango_mgmt_rpc_call);

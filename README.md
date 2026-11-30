@@ -4,7 +4,7 @@ Linux kernel drivers for MangoBoost BoostX cards built on Xilinx Versal.
 
 | Module | Source | Description |
 |---|---|---|
-| `mango-mgmt.ko` | [`src/mango_mgmt`](src/mango_mgmt/README.md) | Host↔SoC management link (MPIPE netdev, RPC, SoC console) and card management (SMI: sensors, hwmon, flash, EEPROM, QSFP) |
+| `mango-mgmt.ko` | `src/mango_mgmt` | Host↔SoC management link (MPIPE netdev, RPC, SoC console) and card management (SMI: sensors, hwmon, flash, EEPROM, QSFP) |
 
 The same module runs on both ends of the card: on the host it binds the
 PCIe management function (`1f52:2100`), on the card's SoC it binds the
@@ -23,8 +23,7 @@ PCIe management function (`1f52:2100`), on the card's SoC it binds the
 | Red Hat Enterprise Linux 9 / 10 | `5.14`, `6.12` |
 
 Kernel API differences are detected from the target kernel's headers at
-build time (see [`src/libcompat`](src/libcompat/README.md)), never from
-its version number.
+build time (`src/libcompat`), never from its version number.
 
 ## Build
 
@@ -51,8 +50,8 @@ $ sudo modprobe mango-mgmt
 For another kernel, pass the same `KERNEL_BUILD` to `modules_install` and
 run `depmod -a <kernel-release>`.
 
-Module parameters are described in
-[`src/mango_mgmt/README.md`](src/mango_mgmt/README.md#module-params).
+Module parameters are listed with their descriptions by
+`modinfo -p mango-mgmt`.
 
 ## Contributing
 

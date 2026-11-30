@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module - SMI platform glue (SoC)
- *
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
  */
 

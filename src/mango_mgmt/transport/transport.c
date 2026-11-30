@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module - Transport layer
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
 #include "transport.h"
 #include "pcie.h"
 #include "mmio.h"
+#include "smi/smi_host.h"
 #include "smi/smi_platform.h"
+#include "smi_glue.h"
 #include "dev.h"
 
 int mango_mgmt_transport_register(void)
 {
 	int err;
 
+	smi_set_host(&mango_mgmt_smi_host_ops);
 	err = mango_mgmt_pcie_register();
 	if (err) {
 		pr_err("Failed to register the MGMT PCI driver.\n");

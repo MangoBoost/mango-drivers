@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module - MMIO transport
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -42,16 +40,13 @@ struct mango_mgmt_mmio_data {
 	phys_addr_t mmreg_paddr[MAX_MMREGS];
 	size_t mmreg_size[MAX_MMREGS];
 
-	/* Interrupt management */
 	enum mango_mgmt_irq_mode irq_mode;
 	int irq;
 
-	char mgmt_addr[48]; /* "mmio:<base_addr>.<node_name>" */
-	u8 mgmt_addr_bin[9]; /* [type:1] [base_phys:8B BE] */
+	char mgmt_addr[48];
+	u8 mgmt_addr_bin[9];
 };
 
-/* MPIPE only; irq_setup falls back to polling when the device tree carries
- * no line. */
 static const struct mango_mgmt_desc mango_mgmt_desc_mmio_v2 = {
 	.regmap = &mango_mgmt_regmap_mmio_v2,
 	.side = MGMT_SIDE_SOC,
@@ -65,7 +60,6 @@ static const struct of_device_id mango_mgmt_mmio_of_ids[] = {
 	{}
 };
 
-/* The module parameter overrides the descriptor's IRQ contract. */
 static enum mango_mgmt_irq_mode
 mango_mgmt_mmio_get_irq_mode(struct mango_mgmt_dev *mgmt)
 {
@@ -76,7 +70,6 @@ mango_mgmt_mmio_get_irq_mode(struct mango_mgmt_dev *mgmt)
 	return mgmt->desc->irq_mode;
 }
 
-/* Requested by mpipe while its HW context exists (irq_setup/irq_teardown). */
 static irqreturn_t mango_mgmt_mmio_intr_handler(int irq, void *arg)
 {
 	struct mango_mgmt_mmio_data *data = arg;
@@ -85,7 +78,6 @@ static irqreturn_t mango_mgmt_mmio_intr_handler(int irq, void *arg)
 	return IRQ_HANDLED;
 }
 
-/* The DT line -> polling (0). Called by mpipe once its HW context exists. */
 static int mango_mgmt_mmio_irq_setup(struct mango_mgmt_dev *mgmt)
 {
 	struct mango_mgmt_mmio_data *data = TO_MMIO_DATA(mgmt);
@@ -153,7 +145,6 @@ static int mango_mgmt_mmio_init(struct mango_mgmt_dev *mgmt)
 
 	np = dev->of_node;
 
-	/* get reg info from a device tree */
 	for (i = 0; i < MAX_MMREGS; i++) {
 		struct resource mmreg;
 
@@ -167,7 +158,6 @@ static int mango_mgmt_mmio_init(struct mango_mgmt_dev *mgmt)
 			break;
 		}
 
-		/* Validate resource range */
 		if (resource_size(&mmreg) == 0) {
 			dev_err(dev, "Invalid resource size for region %d", i);
 			return -EINVAL;
@@ -176,7 +166,6 @@ static int mango_mgmt_mmio_init(struct mango_mgmt_dev *mgmt)
 		dev_info(dev, "MMIO region %d: 0x%llx-0x%llx (size: 0x%llx)", i,
 			 mmreg.start, mmreg.end, resource_size(&mmreg));
 
-		/* no need to explicitly release them */
 		data->mmreg_vaddr[i] = devm_ioremap_resource(dev, &mmreg);
 		if (IS_ERR(data->mmreg_vaddr[i])) {
 			dev_err(dev, "Failed to remap %d-th mmreg resource", i);
@@ -253,7 +242,6 @@ static int mango_mgmt_mmio_probe(struct platform_device *pdev)
 	snprintf(data->mgmt_addr, sizeof(data->mgmt_addr), "mmio:%s",
 		 dev_name(&pdev->dev));
 
-	/* Binary encoding: [0x02] [base_phys:8B BE] */
 	{
 		struct resource *res =
 			platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -282,8 +270,6 @@ static int mango_mgmt_mmio_probe(struct platform_device *pdev)
 
 	err = mango_mgmt_frontend_init_device(mgmt);
 	if (err) {
-		/* -ENODEV the frontend has explained: nothing to bind, or a
-		 * component that said so itself. */
 		if (err != -ENODEV)
 			dev_err(&pdev->dev,
 				"Failed to initialize frontend for MMIO device: %d",
@@ -326,7 +312,7 @@ static void mango_mgmt_mmio_shutdown(struct platform_device *pdev)
 
 	dev_info(&pdev->dev, "Shutting down MangoBoost MMIO Management device");
 
-	mango_mgmt_frontend_quiesce(mgmt);
+	mango_mgmt_frontend_quiesce(mgmt, false);
 
 	dev_info(&pdev->dev,
 		 "MangoBoost MMIO Management device shutdown completed");

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
 #include <linux/module.h>
 
-#include "smi_build_id.h" /* generated: this build, as git names it */
+#include "smi_build_id.h"
 #include "sysfs.h"
 #include "monitor/monitor.h"
 #include "transport/transport.h"
@@ -18,11 +16,12 @@
 #include "api/api.h"
 #include "mpipe/netdev.h"
 #include "mango_dev.h"
+#include "ethport/ethport.h"
 
 int mango_mgmt_irq_mode = -1;
 module_param_named(irq_mode, mango_mgmt_irq_mode, int, 0444);
 MODULE_PARM_DESC(irq_mode,
-		 "SoC MPIPE IRQ mode: -1=auto, 0=none, 2=interrupt, 3=polling");
+		 "IRQ mode: -1=auto, 0=none, 1=msix, 2=legacy, 3=polling");
 
 unsigned short mango_mgmt_rpc_port = 1023;
 module_param_named(rpc_port, mango_mgmt_rpc_port, ushort, 0444);
@@ -35,8 +34,6 @@ MODULE_PARM_DESC(term_port, "Terminal console TCP port (default: 1022)");
 #define MANGO_MGMT_MOD_AUTHOR "MangoBoost, Inc."
 #define MANGO_MGMT_MOD_DESC "MangoBoost Management Module"
 #define MANGO_MGMT_MOD_LICENSE "GPL v2"
-/* The build's commit in the version, so `modinfo` says which source is loaded
- * -- the same two facts the card's log gets over the wire. */
 #define MANGO_MGMT_MOD_VERSION MANGO_DRV_VERSION "+" MANGO_BUILD_ID_STR
 
 static int __init mango_mgmt_mod_init(void)
@@ -45,8 +42,6 @@ static int __init mango_mgmt_mod_init(void)
 
 	pr_debug("MangoBoost Management Module: Initializing...\n");
 
-	/* Bring up the mango_dev presence layer first: its class + bus notifiers
-	 * must exist before mango_core (which loads after us) registers members. */
 	err = mango_dev_init(&mango_mgmt_smi_card_ops);
 	if (err < 0) {
 		pr_err("MangoBoost Management Module: mango_dev init failed: %d\n",
@@ -95,7 +90,6 @@ static int __init mango_mgmt_mod_init(void)
 		goto exit_sysfs;
 	}
 
-	/* SMI class, cdev and FAL before any probe can attach SMI. */
 	pr_debug("MangoBoost Management Module: Initializing mango_smi...\n");
 	err = mango_mgmt_smi_init();
 	if (err < 0) {
@@ -117,6 +111,7 @@ static int __init mango_mgmt_mod_init(void)
 
 exit_smi:
 	mango_mgmt_smi_exit();
+	mango_mgmt_ethport_intents_free();
 exit_monitor:
 	mango_mgmt_monitor_unregister();
 exit_sysfs:
@@ -134,8 +129,10 @@ exit_mango_dev:
 
 static void __exit mango_mgmt_mod_exit(void)
 {
+	mango_dev_stop_works();
 	mango_mgmt_transport_unregister();
 	mango_mgmt_smi_exit();
+	mango_mgmt_ethport_intents_free();
 	mango_mgmt_monitor_unregister();
 	mango_mgmt_sysfs_unregister();
 	mango_mgmt_socket_tty_exit();

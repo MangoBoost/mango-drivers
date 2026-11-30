@@ -1,32 +1,14 @@
-/**
+/*
  * Copyright (c) 2023 Advanced Micro Devices, Inc. All rights reserved.
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
  * SPDX-License-Identifier: MIT
- *
- * This file contains API definitions for HW accesses to GCQ IP.
- *
- * @file gcq_hw.c
- *
  */
 
 #include "gcq_internal.h"
 
-/*****************************************************************************/
-/* Defines                                                                   */
-/*****************************************************************************/
-
 #define GCQ_HW_LOWER_32(val) (val & 0xffffffff)
 #define GCQ_HW_UPPER_32(val) ((val >> 32) & 0xffffffff)
 
-/*****************************************************************************/
-/* Public Functions                                                          */
-/*****************************************************************************/
-
-/**
- *
- * @brief    Initial GCQ IP block mode configuration
- *
- */
 GCQ_ERRORS_TYPE xGCQHWInit(GCQ_MODE_TYPE xMode, uint64_t ullBaseAddr,
 			   uint64_t ullRingAddr,
 			   const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess)
@@ -39,16 +21,8 @@ GCQ_ERRORS_TYPE xGCQHWInit(GCQ_MODE_TYPE xMode, uint64_t ullBaseAddr,
 		GCQ_ERRORS_TYPE xStatus = GCQ_ERRORS_NONE;
 		uint32_t ulValue = 0;
 
-		/*
-         * The high/low memory address are meant to be used to store the base address of
-         * where the ring buffer is located in memory, in the current HW implementation this
-         * doesn't seem to be used, setting anyway as will maybe be required in the future.
-         */
 		switch (xMode) {
 		case GCQ_MODE_TYPE_CONSUMER_MODE:
-			/*
-                 * In consumer mode we don't perform a soft reset and the HW is owned by the producer
-                 */
 			ulValue = FIELD_SET(GCQ_CONSUMER_CQ_QUEUE_MEM_ADDR_LOW,
 					    GCQ_HW_LOWER_32(ullRingAddr));
 			pxGCQIOAccess->xGCQWriteReg32(
@@ -64,10 +38,6 @@ GCQ_ERRORS_TYPE xGCQHWInit(GCQ_MODE_TYPE xMode, uint64_t ullBaseAddr,
 			break;
 
 		case GCQ_MODE_TYPE_PRODUCER_MODE:
-			/*
-                 * Performs a soft reset of all submission queue and completion queue registers.
-                 * The reset field is self-clearing once set.
-                 */
 			ulValue = pxGCQIOAccess->xGCQReadReg32(
 				(ullBaseAddr +
 				 GCQ_PRODUCER_SQ_RESET_INTERRUPT_CTRL));
@@ -107,11 +77,6 @@ GCQ_ERRORS_TYPE xGCQHWInit(GCQ_MODE_TYPE xMode, uint64_t ullBaseAddr,
 	}
 }
 
-/**
- *
- * @brief    Configure the GCQ IP block interrupt mode
- *
- */
 GCQ_ERRORS_TYPE xGCQHWConfigureInterruptMode(
 	GCQ_MODE_TYPE xMode, GCQ_INTERRUPT_MODE_TYPE xIntMode,
 	uint64_t ullBaseAddr, const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess)
@@ -131,7 +96,6 @@ GCQ_ERRORS_TYPE xGCQHWConfigureInterruptMode(
 				  GCQ_CONSUMER_CQ_RESET_INTERRUPT_CTRL);
 			switch (xIntMode) {
 			case GCQ_INTERRUPT_MODE_POLLING:
-				/* In polling mode we disable interrups */
 				ulValue = FIELD_SET(
 					GCQ_CONSUMER_CQ_RESET_INTERRUPT_CTRL_ENABLE_MASK,
 					GCQ_INTERRUPT_CTRL_DISABLE);
@@ -165,7 +129,6 @@ GCQ_ERRORS_TYPE xGCQHWConfigureInterruptMode(
 				  GCQ_PRODUCER_SQ_RESET_INTERRUPT_CTRL);
 			switch (xIntMode) {
 			case GCQ_INTERRUPT_MODE_POLLING:
-				/* In polling mode we disable interrups */
 				ulValue = FIELD_SET(
 					GCQ_PRODUCER_SQ_RESET_INTERRUPT_CTRL_ENABLE_MASK,
 					GCQ_INTERRUPT_CTRL_DISABLE);
@@ -209,11 +172,6 @@ GCQ_ERRORS_TYPE xGCQHWConfigureInterruptMode(
 	}
 }
 
-/**
- *
- * @brief   Trigger an interrupt, used for interrupt reg mode only
- *
- */
 GCQ_ERRORS_TYPE xGCQHWTriggerInterrupt(GCQ_MODE_TYPE xMode,
 				       uint64_t ullBaseAddr,
 				       const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess)
@@ -255,10 +213,6 @@ GCQ_ERRORS_TYPE xGCQHWTriggerInterrupt(GCQ_MODE_TYPE xMode,
 	}
 }
 
-/**
- * @brief   Check the interrupt status, used for interrupt reg mode only
- *
- */
 GCQ_ERRORS_TYPE xGCQHWClearInterrupt(GCQ_MODE_TYPE xMode, uint64_t ullBaseAddr,
 				     const GCQ_IO_ACCESS_TYPE *pxGCQIOAccess)
 {
@@ -283,7 +237,6 @@ GCQ_ERRORS_TYPE xGCQHWClearInterrupt(GCQ_MODE_TYPE xMode, uint64_t ullBaseAddr,
 		}
 
 		if (GCQ_ERRORS_NONE == xStatus) {
-			/* Reading this register clears the completion queue interrupt if asserted */
 			pxGCQIOAccess->xGCQReadReg32(ullReg);
 			GCQ_DEBUG("Interrupt Cleared [%s]\r\n",
 				  pcGCQModeStr[xMode]);

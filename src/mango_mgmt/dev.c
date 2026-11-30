@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * MangoBoost Management Module - Management device
- *
  * Copyright (c) 2025, MangoBoost, Inc. All rights reserved.
  */
 
@@ -12,6 +10,7 @@
 #include "regmap.h"
 #include "transport/transport.h"
 #include "monitor/monitor.h"
+#include "smi_glue.h"
 
 #define TO_MGMT_PRIV(mgmt) container_of(mgmt, struct mango_mgmt_priv, mgmt)
 
@@ -36,14 +35,13 @@ mango_mgmt_dev_alloc(struct device *dev, struct mango_mgmt_transport *transport,
 	mgmt->desc = desc;
 	mgmt->transport = transport;
 	mgmt->mgmt.devid = -1;
-	transport->mgmt = mgmt; /* IRQ handlers reach mgmt through it */
+	mango_mgmt_smi_setup(mgmt);
+	transport->mgmt = mgmt;
 
 	err = transport->init(mgmt);
 	if (err < 0)
 		goto err_free_priv;
 
-	/* The identification block: VERSION and what the card was built with.
-	 * An undefined value means the block is not where the regmap says. */
 	mgmt->ident.version = mango_mgmt_regmap_read(mgmt, MGMT_REG_V2_VERSION);
 	mgmt->ident.configuration =
 		mango_mgmt_regmap_read(mgmt, MGMT_REG_V2_CONFIGURATION);

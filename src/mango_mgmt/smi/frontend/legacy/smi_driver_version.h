@@ -16,4 +16,4 @@
 #define GIT_BRANCH ""
 #define GIT_STATUS (0)
 
-#endif // _SMI_DRIVER_VERSION_H_
+#endif

@@ -28,9 +28,9 @@ file. License texts other than GPL-2.0 are in the LICENSES directory.
       Modifications Copyright (c) 2025-2026 MangoBoost, Inc.
       Files:
           src/mango_mgmt/smi/smi_mod.c, smi_top.{c,h}, smi_ioctl.h,
-              profile_fal.h
+              profile_fal.h, smi.h
           src/mango_mgmt/smi/backend/smc_proxy.{c,h},
-              smi_smc_control.{c,h}
+              smi_smc_control.{c,h}, smi_cmd.c
           src/mango_mgmt/smi/core/smi_eeprom.{c,h}, smi_flash.{c,h},
               smi_sensor.{c,h}
           src/mango_mgmt/smi/frontend/smi_hwmon.{c,h}, smi_node.{c,h}
@@ -63,3 +63,9 @@ file. License texts other than GPL-2.0 are in the LICENSES directory.
       License text: LICENSE, LICENSES/Linux-syscall-note
       Userspace programs that use this interface through system calls are
       not derived works of the driver.
+
+  SMI INFO, CALL and PORT_SET ioctl interface used by userspace
+      GPL-2.0 WITH Linux-syscall-note
+      Files:
+          src/mango_mgmt/smi/smi_uapi_v2.h
+      License text: LICENSE, LICENSES/Linux-syscall-note

@@ -9,7 +9,8 @@ MOD_NAME := mango-mgmt
 obj-m += $(MOD_NAME).o
 
 # Include roots the SMI sources name their headers from.
-LIBSMI_CFLAGS := -I$(src)/smi -I$(src)/smi/frontend \
+LIBSMI_CFLAGS := -I$(src)/smi -I$(src)/smi/core -I$(src)/smi/backend \
+                 -I$(src)/smi/backend/transport -I$(src)/smi/frontend \
                  -I$(src)/smi/backend/transport/fal \
                  -I$(src)/smi/backend/transport/fal/gcq \
                  -I$(src)/smi/backend/transport/fal/rpmsg \

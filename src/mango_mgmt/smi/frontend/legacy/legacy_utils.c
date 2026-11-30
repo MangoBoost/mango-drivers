@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * legacy_utils.c - The growing string the device map is written into.
- *
  * Copyright (c) 2023 Advanced Micro Devices, Inc. All rights reserved.
  * Copyright (c) 2026, MangoBoost, Inc. All rights reserved.
  */
 
-#include <linux/slab.h> /* kmalloc */
-#include <linux/string.h> /* memcpy, strlen */
+#include <linux/slab.h>
+#include <linux/string.h>
 
 #include "legacy_utils.h"
 #include "smi.h"
