@@ -46,6 +46,43 @@ file. License texts other than GPL-2.0 are in the LICENSES directory.
           src/mango_mgmt/term/vring_host.{c,h}
       License text: LICENSE
 
+  AMD/Xilinx QDMA Linux driver library, libqdma (modified)
+      GPL-2.0 | https://github.com/Xilinx/dma_ip_drivers
+          commit a93d4a4870e4 (the v2023.2.1 release),
+          QDMA/linux-kernel/driver/libqdma
+      Copyright (c) 2017-2022, Xilinx, Inc. All rights reserved.
+      Copyright (c) 2022-2023, Advanced Micro Devices, Inc. All rights reserved.
+      Modifications Copyright (c) 2022-2026 MangoBoost, Inc.
+      Files:
+          src/libqdma/*
+      License text: LICENSE
+
+  Linux kernel virtio_net and virtio_ring (adapted)
+      GPL-2.0-or-later | https://git.kernel.org/ drivers/net/virtio_net.c,
+          drivers/virtio/virtio_ring.c
+      Copyright 2007 Rusty Russell IBM Corporation
+      Files:
+          src/mango_aux/net/libvirtio/*
+          src/mango_aux/net/backend/bnic.c
+      License text: LICENSE
+
+  Linux kernel virtio ring layout definitions (adapted)
+      BSD-3-Clause | https://git.kernel.org/
+          include/uapi/linux/virtio_ring.h
+      Copyright Rusty Russell IBM Corporation 2007.
+      Files:
+          src/mango_aux/net/libvirtio/mango_virtio_net_vring.h
+      License text: LICENSES/BSD-3-Clause
+
+  Linux kernel huge page table walk (adapted)
+      GPL-2.0 | https://git.kernel.org/ mm/hugetlb.c,
+          arch/x86/mm/hugetlbpage.c
+      (C) Nadia Yvette Chambers, April 2004
+      Copyright (C) 2002, Rohit Seth
+      Files:
+          src/mango_core/hugetlb.c
+      License text: LICENSE
+
 
 2. MangoBoost files under other licenses
 ===============================================================================
@@ -69,3 +106,11 @@ file. License texts other than GPL-2.0 are in the LICENSES directory.
       Files:
           src/mango_mgmt/smi/smi_uapi_v2.h
       License text: LICENSE, LICENSES/Linux-syscall-note
+
+  Core driver ioctl and mmap interface used by userspace
+      GPL-2.0 WITH Linux-syscall-note
+      Files:
+          src/uapi/mango.h
+      License text: LICENSE, LICENSES/Linux-syscall-note
+      Userspace programs that use this interface through system calls are
+      not derived works of the driver.
