@@ -9,7 +9,11 @@ REPO_ROOT=$( cd -- "$SCRIPT_DIR/.." &> /dev/null && pwd )
 CLANG_FORMAT=${CLANG_FORMAT:-clang-format-14}
 TARGET_DIRS=(
   src/libcompat
+  src/libqdma
+  src/mango_core
+  src/mango_aux/net
   src/mango_mgmt
+  src/uapi
 )
 
 if ! command -v "$CLANG_FORMAT" > /dev/null 2>&1; then
